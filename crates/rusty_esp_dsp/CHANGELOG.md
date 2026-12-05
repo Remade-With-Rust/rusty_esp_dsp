@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/Remade-With-Rust/rusty_esp_dsp/compare/rusty_esp_dsp-v0.1.3...rusty_esp_dsp-v0.1.4) - 2026-12-05
+
+### Other
+
+- 1,663 active installs
+- 1,618 active installs
+- 1,408 active installs
+- 1,288 active installs
+
 ## [0.1.3](https://github.com/Remade-With-Rust/rusty_esp_dsp/compare/rusty_esp_dsp-v0.1.2...rusty_esp_dsp-v0.1.3) - 2026-11-23
 
 ### Other
