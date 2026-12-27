@@ -14,7 +14,7 @@
 
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::frame::{Geometry, PixelFormat};
-use rusty_esp_core::pcm::{as_u16, as_u16_mut};
+use rusty_esp_core::pcm::{as_i32, as_u16, as_u16_mut};
 
 use crate::{expect_image, expect_len};
 
@@ -330,6 +330,19 @@ pub fn yuyv_to_gray8(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     Ok(pixels)
 }
 
+/// The rounded means of two 2×2 boxes: `a` holds four pixels of one row, `b`
+/// the four below them. Bytes 0 and 2 of the result, the rest is residue.
+///
+/// Every other byte of a word has eight clear bits above it once masked, and
+/// a box sums to at most `4 · 255 + 2`, ten bits, so two boxes add side by
+/// side in one word.
+#[inline]
+const fn mean4x2_gray8(a: u32, b: u32) -> u32 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let sum = (a & EVEN) + ((a >> 8) & EVEN) + (b & EVEN) + ((b >> 8) & EVEN);
+    (sum + 0x0002_0002) >> 2
+}
+
 /// 2× box downscale of a Gray8 image; odd trailing rows/columns are dropped.
 /// Returns the output geometry.
 pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<Geometry> {
@@ -338,6 +351,25 @@ pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) ->
     let (ow, oh) = (w / 2, h / 2);
     let out = Geometry::new(ow as u32, oh as u32, PixelFormat::Gray8)?;
     expect_len(dst, ow * oh)?;
+    // WORD ARM: the image is words and so is every row of it. One load
+    // brings four pixels and both boxes of a word pair add at once.
+    if w % 4 == 0 {
+        if let Some(words) = as_i32(&src[..w * h]) {
+            // `Geometry::new` refused a zero width, so no chunk is empty.
+            let rows = words.chunks_exact(w / 4 * 2);
+            for (rows, drow) in rows.zip(dst[..ow * oh].chunks_exact_mut(ow)) {
+                let (r0, r1) = rows.split_at(w / 4);
+                for ((a, b), d) in r0.iter().zip(r1).zip(drow.chunks_exact_mut(2)) {
+                    let m = mean4x2_gray8(*a as u32, *b as u32);
+                    d[0] = m as u8;
+                    d[1] = (m >> 16) as u8;
+                }
+            }
+            return Ok(out);
+        }
+    }
+
+    // BYTE ARM: the oracle, and every width or address that is not words.
     // Slice both source rows to exactly the span this row reads and slice the
     // destination row too, then walk them as fixed 2-byte chunks. Indexing
     // `r0[2 * ox + 1]` and `dst[oy * ow + ox]` left the compiler unable to
