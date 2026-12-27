@@ -64,16 +64,19 @@ fn dot_narrow(a: &[i16], b: &[i16]) -> i64 {
     let mut total = 0i64;
     for (a, b) in a.chunks(DOT_RUN).zip(b.chunks(DOT_RUN)) {
         let (mut low, mut high) = (0i32, 0i32);
-        let mut ca = a.chunks_exact(4);
-        let mut cb = b.chunks_exact(4);
+        let mut ca = a.chunks_exact(8);
+        let mut cb = b.chunks_exact(8);
         for (x, y) in ca.by_ref().zip(cb.by_ref()) {
-            let p0 = i32::from(x[0]) * i32::from(y[0]);
-            let p1 = i32::from(x[1]) * i32::from(y[1]);
-            let p2 = i32::from(x[2]) * i32::from(y[2]);
-            let p3 = i32::from(x[3]) * i32::from(y[3]);
-            let (q0, q1) = (p0.wrapping_add(p1), p2.wrapping_add(p3));
+            // Written out: at opt-level s and z a loop over the pairs stays a
+            // loop, through an array in memory (+11 % of the CSI chain).
+            let q0 = mul_pair(x[0], y[0], x[1], y[1]);
+            let q1 = mul_pair(x[2], y[2], x[3], y[3]);
+            let q2 = mul_pair(x[4], y[4], x[5], y[5]);
+            let q3 = mul_pair(x[6], y[6], x[7], y[7]);
             low = low.wrapping_add(q0).wrapping_add(q1);
+            low = low.wrapping_add(q2).wrapping_add(q3);
             high += (q0.wrapping_sub(1) >> 16) + (q1.wrapping_sub(1) >> 16);
+            high += (q2.wrapping_sub(1) >> 16) + (q3.wrapping_sub(1) >> 16);
         }
         for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
             let p = i32::from(x) * i32::from(y);
@@ -104,6 +107,12 @@ pub fn sum_sq_i16(a: &[i16]) -> i64 {
         acc += u64::from(sq(x));
     }
     acc as i64
+}
+
+/// `x0·y0 + x1·y1`, which leaves `i32` in one case only: exactly `2^31`.
+#[inline]
+fn mul_pair(x0: i16, y0: i16, x1: i16, y1: i16) -> i32 {
+    (i32::from(x0) * i32::from(y0)).wrapping_add(i32::from(x1) * i32::from(y1))
 }
 
 /// `x²`, at most `2^30`.
