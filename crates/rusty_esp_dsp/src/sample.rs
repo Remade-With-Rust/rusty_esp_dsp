@@ -180,12 +180,22 @@ fn peak_extremes(a: &[i16]) -> u16 {
 /// outside `-peak ..= peak`; almost no sample is.
 fn peak_range(a: &[i16]) -> u16 {
     let (mut peak, mut span) = (0u32, 0u32);
-    for &x in a {
+    let mut look = |x: i16| {
         let v = i32::from(x);
         if (v as u32).wrapping_add(peak) > span {
             peak = v.unsigned_abs();
             span = 2 * peak;
         }
+    };
+    let mut c = a.chunks_exact(4);
+    for x in c.by_ref() {
+        look(x[0]);
+        look(x[1]);
+        look(x[2]);
+        look(x[3]);
+    }
+    for &x in c.remainder() {
+        look(x);
     }
     peak as u16
 }
