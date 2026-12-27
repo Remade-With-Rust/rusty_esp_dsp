@@ -642,3 +642,18 @@ fn peak_is_the_oracle_wherever_the_peak_is() {
         }
     }
 }
+
+#[test]
+fn mono_to_stereo_doubles_every_sample() {
+    for n in 0..90usize {
+        for (o, od) in OFFSETS.into_iter().flat_map(|o| [(o, 0), (o, 2)]) {
+            stage(n as u64, (n * 2, o), (0, 0), (n * 4, od), |a, _, d| {
+                let a = i16s(a);
+                let d = rusty_esp_core::pcm::as_i16_mut(d).unwrap();
+                pie_s3::mono_to_stereo_i16(a, d);
+                let want: Vec<i16> = a.iter().flat_map(|&x| [x, x]).collect();
+                assert_eq!(d, want, "{n} samples at +{o} -> +{od}");
+            });
+        }
+    }
+}

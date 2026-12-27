@@ -1512,6 +1512,11 @@ fn mono_to_stereo_i16_unaligned_src(src: &[i16], dst: &mut [i16]) -> usize {
     // kernels whose window work is one or two instructions -- and costs
     // where it is long. This body read +52.8% with it. See the P7 entry.
     let body = (n - UNALIGNED_TAIL) / 16 * 16;
+    // A do-while loop, and `n` in 16..=23 passes the guard above with no
+    // whole trip in it: see `convert_i32_to_i16_unaligned_src`.
+    if body == 0 {
+        return 0;
+    }
     let mut ps = src.as_ptr().cast::<u8>();
     let mut pd = dst.as_mut_ptr().cast::<u8>();
     let mut left = body / 16;
