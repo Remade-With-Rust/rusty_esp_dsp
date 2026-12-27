@@ -1799,3 +1799,102 @@ apparent +16.7% is layout: at n = 239 the selection is deterministic
 (`unaligned_body(239,24) = 216 < 224`), so the shipped path takes the same
 16-wide arm it took before, and the code cannot have changed cost. Every
 verdict above rests on the **same-build** A/B instead (§12).
+
+---
+
+## 2026-12-26: instruction counts on RV32IMAC, at the levels firmwares ship
+
+**Instrument.** An RV32IMAC interpreter that counts instructions exactly, on
+the real consumers: the CSI chain of `rusty_esp_signal-core` (1,300 frames),
+the voice chain of `rusty_esp_audio-core` (60 blocks), the capture firmware's
+pixel pass at 96x96 and 320x240, odd sizes and slid buffers, level blocks of
+0 to 1,024 samples, sample conversion, block costs. Every run prints a hash of
+its outputs; none moved. Counts are not cycles, and the PIE twins were not
+counted: this is the scalar path, which the C6 runs and an S3 without
+`pie-s3`. Most firmwares build at `opt-level = "s"` and some at `"z"`, so
+those two decide.
+
+| path | s, before | s, after | | z | 3 |
+|---|---:|---:|---:|---:|---:|
+| CSI presence + phase + vitals, 1300 frames | 187,915,882 | 154,077,290 | **-18.0%** | -19.4% | -20.4% |
+| voice chain, 60 blocks of 320 | 30,634,779 | 30,469,098 | **-0.5%** | -0.5% | -0.2% |
+| camera pixel pass, 96x96 | 1,745,845 | 794,442 | **-54.5%** | -48.3% | -27.9% |
+| camera pass, 320x240 | 14,426,607 | 6,611,650 | **-54.2%** | -47.9% | -27.8% |
+| odd sizes, slid buffers | 2,585,439 | 1,367,116 | **-47.1%** | -31.4% | -22.7% |
+| levels, 0..1024 samples | 235,253 | 184,288 | **-21.7%** | -18.5% | -10.7% |
+| sample conversion | 1,251,940 | 1,251,940 | **+0.0%** | +0.0% | +0.0% |
+| block costs | 102,298 | 102,298 | **+0.0%** | +0.0% | +0.0% |
+
+### The wins, one commit each
+
+Path is the consumer the kernel runs in, kernel is one call of it alone; each
+row is against the row landed before it.
+
+| vein | change | path at s | kernel at s | kernel at z | kernel at 3 |
+|---|---|---:|---:|---:|---:|
+| no 64-bit add per sample | `dot_i16`: total modulo 2^32 plus a sum of high halves | csi -13.43% | -23.4% | -25.6% | -27.4% |
+| no 64-bit add per sample | `sum_sq_i16`: squares paired in `u32` | voice -0.27% | -31.5% | -30.1% | -31.2% |
+| sign and range out of the element path | `peak_abs_i16`: two extremes, one absolute value | voice -0.27% | -36.9% | -26.6% | +8.6% |
+| sign and range out of the element path | `clamp`: one unsigned compare | camera -16.33% | -46.7% | -14.1% | -47.6% |
+| a pixel box in one word | `downscale2x_rgb565` | camera -7.80% | -44.9% | -29.9% | -48.0% |
+| a pixel box in one word | `downscale2x_gray8` | camera -1.98% | -47.6% | -77.5% | -18.8% |
+| chunks as arrays | `rgb888_to_rgb565` | camera -6.50% | -33.5% | -29.8% | +1.7% |
+| chunks as arrays | `yuyv_to_gray8` | camera -3.31% | -37.9% | -42.8% | +8.4% |
+| chunks as arrays | `yuyv_to_rgb565` | camera -2.90% | -10.6% | -19.1% | +2.2% |
+| constant indices | `rgb888_to_rgb565` | camera -3.51% | -23.8% | -22.5% | +0.0% |
+| constant indices | `rgb565_to_rgb888` | camera -3.83% | -16.9% | -4.5% | +0.0% |
+| constant indices | `yuyv_to_gray8` | camera -3.71% | -59.5% | -64.1% | +0.0% |
+| constant indices | `yuyv_to_rgb565` | camera -2.89% | -10.3% | -0.4% | +0.0% |
+| constant indices | `downscale2x_rgb565` | camera -1.51% | -10.9% | -4.0% | +0.6% |
+| single | `rgb565_to_rgb888` | camera -0.72% | -3.4% | -68.1% | +2.2% |
+| single | `isqrt`: table seed, one division at most | csi -4.93% | -57.1% | -53.5% | -53.2% |
+| single | YUYV chroma once per pair | camera -19.20% | -35.5% | -31.3% | +0.0% |
+
+**What the veins have in common.** The 2026-09 rounds tuned these loops at
+`opt-level = 3` and on the S3. At `s` and `z` the compiler keeps what 3 folds
+away: `chunks_exact(N).zip(chunks_exact_mut(M))` is a call and its chunks are
+slices of unknown length, `for k in 0..16` is a loop, `yuv_to_rgb` is a call
+per pixel, and at `z` even a three-byte `copy_from_slice` is a call to
+`memcpy`. At 3 the last three veins are worth nothing or cost a little:
+together +1.6% of the camera pass, out of a net -27.9%.
+
+**Correction to 2026-09-02.** "The compiler already shares the chroma" holds
+at `opt-level = 3`. At `s` it was worth -19.2% of the camera pass.
+
+### Costs, stated
+
+- `peak_abs_i16` alone at `opt-level = 3`: +8.6% (+0.04% of the voice chain).
+- On an x86-64 host at `opt-level = 3`: camera pass -16.1%, but
+  `yuyv_to_rgb888` +14.5% and `yuyv_to_gray8` +14.2%. The host has conditional
+  moves and wide registers; it is not what these are for.
+- `isqrt` carries a 256-byte table.
+
+### Refuted
+
+- `dot_i16`'s 32-bit form on a 64-bit host at `s`: +27.7 % of the CSI chain
+  (108,385,427 to 138,396,310). The host keeps the `i64` loop, by `cfg!`.
+- Arrays alone, the copies left in, for `rgb565_to_rgb888`: +2.2 % at `s`
+  (204,004 to 208,585). With three stores for the copy it pays, and landed.
+- The same three stores in `yuyv_to_rgb888`: -78.2% at `z`, but +2.6% at `s`
+  (+0.55% of the camera pass), which is what the capture firmware
+  builds at. Reverted; it is the change to make if a `z` firmware takes it.
+
+### Bugs fixed on the way
+
+`tests/pie_s3_on_host.rs` interprets the PIE assembly on the host and refuses
+any access outside the caller's buffers. It found four faults in the S3 twins
+and its sweeps are their regression tests; each failed before its fix.
+
+- `sum_sq_i16` of 24 to 39 samples off a 16-byte boundary returned 0: R5's
+  do-while guard, in the one arm that returns the sum and not a count.
+- `peak_abs_i16` off a boundary ran on through memory at the same lengths, and
+  stored its lanes to locals that nothing had aligned.
+- `mono_to_stereo_i16` of 16 to 23 samples ran off its buffers: the R5 defect
+  in a sixth kernel.
+- `gain_i16` at q15 = 65,536 and up wrapped to the other sign instead of
+  clamping.
+- `stride * rows` and `width * height` could wrap on a 32-bit chip and pass the
+  length check; now `InvalidGeometry` (`tests/extents.rs`).
+
+Not run on a board: the fixes are checked by the interpreter and by the
+Xtensa compile gate.
