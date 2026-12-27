@@ -1816,12 +1816,13 @@ those two decide.
 
 | path | s, before | s, after | | z | 3 |
 |---|---:|---:|---:|---:|---:|
-| CSI presence + phase + vitals, 1300 frames | 187,915,882 | 154,077,290 | **-18.0%** | -19.4% | -20.4% |
-| voice chain, 60 blocks of 320 | 30,634,779 | 30,469,098 | **-0.5%** | -0.5% | -0.2% |
+| CSI presence + phase + vitals, 1300 frames | 187,915,881 | 142,019,908 | **-24.4%** | -25.2% | -25.6% |
+| CSI, 1000 recorded C6 frames + 500 synthetic | 226,921,351 | 173,451,730 | **-23.6%** | -24.3% | -24.7% |
+| voice chain, 60 blocks of 320 | 30,634,779 | 30,350,813 | **-0.9%** | -1.0% | -0.6% |
 | camera pixel pass, 96x96 | 1,745,845 | 794,442 | **-54.5%** | -48.3% | -27.9% |
 | camera pass, 320x240 | 14,426,607 | 6,611,650 | **-54.2%** | -47.9% | -27.8% |
 | odd sizes, slid buffers | 2,585,439 | 1,367,116 | **-47.1%** | -31.4% | -22.7% |
-| levels, 0..1024 samples | 235,253 | 184,288 | **-21.7%** | -18.5% | -10.7% |
+| levels, 0..1024 samples | 235,253 | 156,036 | **-33.7%** | -33.9% | -25.5% |
 | sample conversion | 1,251,940 | 1,251,940 | **+0.0%** | +0.0% | +0.0% |
 | block costs | 102,298 | 102,298 | **+0.0%** | +0.0% | +0.0% |
 
@@ -1856,8 +1857,22 @@ row is against the row landed before it.
 | constant indices | `yuyv_to_rgb565` | camera -2.89% | -10.3% | -0.4% | +0.0% |
 | constant indices | `downscale2x_rgb565` | camera -1.51% | -10.9% | -4.0% | +0.6% |
 | single | `rgb565_to_rgb888` | camera -0.72% | -3.4% | -68.1% | +2.2% |
-| single | `isqrt`: table seed, one division at most | csi -4.93% | -57.1% | -53.5% | -53.2% |
+| square root | `isqrt`: table seed, one division at most | csi -4.93% | -57.1% | -53.5% | -53.2% |
 | single | YUYV chroma once per pair | camera -19.20% | -35.5% | -31.3% | +0.0% |
+| no 64-bit add per sample | `dot_i16`: one high half per pair of products | csi -3.45% | -6.4% | -6.4% | -6.8% |
+| more samples per trip | `dot_i16`: eight products a trip | csi -3.76% | -7.9% | -6.6% | -4.6% |
+| sign and range out of the element path | `peak_abs_i16`: one range test against the peak so far | voice -0.25% | -42.2% | -43.6% | -42.1% |
+| more samples per trip | `peak_abs_i16`: four samples a trip | voice -0.14% | -22.8% | -33.0% | -28.5% |
+| square root | `isqrt`: the size found from the top, one variable shift | csi -0.81% | -4.5% | -4.4% | -4.1% |
+
+The last five rows were added after an independent recount. They work on
+kernels that rows above had already improved, and each is against the row
+landed before it, so the two `dot_i16` rows and the two `peak_abs_i16` rows add
+to the earlier ones. The kernel columns of the last row are over the full range
+of `u32`: it changes values of `2^16` and up only, where CSI energies are rare
+and the phase detector's mean vectors usual. A block whose peak rises at every
+sample, the worst case of the range test, still costs less than before: 3,222
+to 2,504 for 320 samples.
 
 **What the veins have in common.** The 2026-09 rounds tuned these loops at
 `opt-level = 3` and on the S3. At `s` and `z` the compiler keeps what 3 folds
@@ -1872,11 +1887,15 @@ at `opt-level = 3`. At `s` it was worth -19.2% of the camera pass.
 
 ### Costs, stated
 
-- `peak_abs_i16` alone at `opt-level = 3`: +8.6% (+0.04% of the voice chain).
+- `peak_abs_i16` at `opt-level = 3`: the first step cost +8.6%; with the range
+  test the kernel is -55.1% against the start.
 - On an x86-64 host at `opt-level = 3`: camera pass -16.1%, but
   `yuyv_to_rgb888` +14.5% and `yuyv_to_gray8` +14.2%. The host has conditional
   moves and wide registers; it is not what these are for.
 - `isqrt` carries a 256-byte table.
+- On a 64-bit host `dot_i16` and `peak_abs_i16` keep their earlier loops, by
+  `cfg!`, so of the last five rows only `isqrt` reaches it: CSI chain -1.3% at
+  `s`, -1.4% at 3; 512 small CSI energies +0.5% (16,555 to 16,633).
 
 ### Refuted
 
@@ -1887,6 +1906,19 @@ at `opt-level = 3`. At `s` it was worth -19.2% of the camera pass.
 - The same three stores in `yuyv_to_rgb888`: -78.2% at `z`, but +2.6% at `s`
   (+0.55% of the camera pass), which is what the capture firmware
   builds at. Reverted; it is the change to make if a `z` firmware takes it.
+- `dot_i16`'s eight products through a loop over an array of four pairs: +11.3%
+  of the CSI chain at `s` (148,767,465 to 165,637,669). Written out, it pays.
+- `dot_i16` with the single run split from the walk over runs: +1.3% of the CSI
+  chain (143,180,065 to 145,059,605). The call costs more than the walk.
+- `isqrt` with a constant shift for each of the eight sizes: -1.36% of the CSI
+  chain at `s`, but +1.4% at `opt-level = 3` and 142 bytes more code. One
+  variable shift gains at every level and costs 22 bytes, and landed.
+- `isqrt` finding the size in a loop: +0.16% of the CSI chain.
+- `sum_sq_i16` with eight samples a trip: kernel -4.6%, but -0.03% of the voice
+  chain and -0.02% of the CSI chain. Under the floor, not landed.
+- `isqrt` looking for sizes under `2^16` from the top as well: -0.16% of the CSI chain, and
+  -0.06% on recorded frames, where nearly every energy is between 4,096 and
+  16,384. Under the floor on real data, not landed.
 
 ### Bugs fixed on the way
 
