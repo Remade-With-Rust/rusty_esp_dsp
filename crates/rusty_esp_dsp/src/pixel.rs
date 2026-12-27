@@ -181,9 +181,9 @@ pub fn rgb565_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         let (svb, svt) = sv.split_at(body);
         let (dvb, dvt) = dv.split_at_mut(body * 3);
         for (s, d) in svb.chunks_exact(8).zip(dvb.chunks_exact_mut(24)) {
-            for k in 0..8 {
-                d[k * 3..k * 3 + 3].copy_from_slice(&unpack_rgb565(s[k]));
-            }
+            unroll!(K in 0 1 2 3 4 5 6 7 => {
+                d[K * 3..K * 3 + 3].copy_from_slice(&unpack_rgb565(s[K]));
+            });
         }
         for (s, d) in svt.iter().zip(dvt.chunks_exact_mut(3)) {
             d.copy_from_slice(&unpack_rgb565(*s));
