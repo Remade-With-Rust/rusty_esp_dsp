@@ -447,3 +447,173 @@ fn sum_sq_is_the_oracle_at_every_length_and_offset() {
         }
     }
 }
+
+#[test]
+fn dot_is_the_oracle_at_every_pair_of_offsets() {
+    for n in 0..90usize {
+        for (oa, ob) in OFFSETS.into_iter().flat_map(|a| OFFSETS.map(|b| (a, b))) {
+            stage(n as u64, (n * 2, oa), (n * 2, ob), (0, 0), |a, b, _| {
+                let (a, b) = (i16s(a), i16s(b));
+                let want = sample::dot_i16(a, b);
+                assert_eq!(pie_s3::dot_i16(a, b), want, "{n} at +{oa} +{ob}");
+            });
+        }
+    }
+}
+
+#[test]
+fn mix_and_stereo_to_mono_are_their_definitions() {
+    for n in 0..90usize {
+        for (oa, ob) in OFFSETS.into_iter().flat_map(|a| OFFSETS.map(|b| (a, b))) {
+            stage(n as u64, (n * 2, oa), (n * 2, ob), (n * 2, 0), |a, b, d| {
+                let (a, b) = (i16s(a), i16s(b));
+                let d = rusty_esp_core::pcm::as_i16_mut(d).unwrap();
+                pie_s3::mix_i16(a, b, d);
+                let want: Vec<i16> = a.iter().zip(b).map(|(x, y)| x.saturating_add(*y)).collect();
+                assert_eq!(d, want, "mix {n} at +{oa} +{ob}");
+            });
+        }
+        for (oa, od) in OFFSETS.into_iter().flat_map(|a| [(a, 0), (a, 2)]) {
+            stage(n as u64, (n * 4, oa), (0, 0), (n * 2, od), |a, _, d| {
+                let a = i16s(a);
+                let d = rusty_esp_core::pcm::as_i16_mut(d).unwrap();
+                pie_s3::stereo_to_mono_i16(a, d);
+                let mean = |f: &[i16]| ((i32::from(f[0]) + i32::from(f[1])) >> 1) as i16;
+                let want: Vec<i16> = a.chunks_exact(2).map(mean).collect();
+                assert_eq!(d, want, "to mono {n} at +{oa} -> +{od}");
+            });
+        }
+    }
+}
+
+#[test]
+fn the_integer_conversions_are_their_definitions() {
+    use rusty_esp_core::pcm::{as_i16_mut, as_i32, as_i32_mut};
+    for n in 0..110usize {
+        for o in OFFSETS {
+            stage(n as u64, (n * 2, o), (0, 0), (n * 4, 0), |a, _, d| {
+                let (a, d) = (i16s(a), as_i32_mut(d).unwrap());
+                pie_s3::convert_i16_to_i32(a, d);
+                let want: Vec<i32> = a.iter().map(|&x| i32::from(x) << 16).collect();
+                assert_eq!(d, want, "16 to 32, {n} at +{o}");
+            });
+        }
+        for o in [0usize, 4, 8, 12] {
+            stage(n as u64, (n * 4, o), (0, 0), (n * 2, 0), |a, _, d| {
+                let (a, d) = (as_i32(a).unwrap(), as_i16_mut(d).unwrap());
+                pie_s3::convert_i32_to_i16(a, d);
+                let want: Vec<i16> = a.iter().map(|&x| (x >> 16) as i16).collect();
+                assert_eq!(d, want, "32 to 16, {n} at +{o}");
+            });
+            stage(n as u64, (n * 4, o), (0, 0), (n * 4, 0), |a, _, d| {
+                let (a, d) = (as_i32(a).unwrap(), as_i32_mut(d).unwrap());
+                pie_s3::convert_i32_to_i24in32(a, d);
+                let want: Vec<i32> = a.iter().map(|&x| x & !0xFF).collect();
+                assert_eq!(d, want, "32 to 24, {n} at +{o}");
+            });
+        }
+    }
+}
+
+#[test]
+fn the_pixel_twins_are_the_oracle() {
+    for px in (0..150usize).step_by(2) {
+        for (o, od) in (0..16).flat_map(|o| [(o, 0), (o, 1)]) {
+            stage(px as u64, (px * 2, o), (0, 0), (px, od), |a, _, d| {
+                let mut want = vec![0u8; px];
+                pixel::yuyv_to_gray8(a, &mut want).unwrap();
+                assert_eq!(pie_s3::yuyv_to_gray8(a, d).unwrap(), px);
+                assert_eq!(d, want, "gray {px} at +{o} -> +{od}");
+            });
+        }
+        if px % 4 == 0 {
+            for (o, od) in [(0, 0), (1, 0), (0, 2), (8, 0)] {
+                stage(px as u64, (px * 2, o), (0, 0), (px * 2, od), |a, _, d| {
+                    let mut want = vec![0u8; px * 2];
+                    pixel::yuyv_to_rgb565(a, &mut want).unwrap();
+                    pie_s3::yuyv_to_rgb565(a, d).unwrap();
+                    assert_eq!(d, want, "565 {px} at +{o} -> +{od}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn the_downscales_are_the_oracle_at_every_width() {
+    for w in 2..110u32 {
+        let (n, out) = (w as usize * 5, w as usize / 2 * 2);
+        for (o, od) in [(0, 0), (1, 0), (7, 0), (0, 3)] {
+            stage(u64::from(w), (n, o), (0, 0), (out, od), |a, _, d| {
+                let mut want = vec![0u8; out];
+                pixel::downscale2x_gray8(a, w, 5, &mut want).unwrap();
+                pie_s3::downscale2x_gray8(a, w, 5, d).unwrap();
+                assert_eq!(d, want, "gray {w} at +{o} -> +{od}");
+            });
+        }
+        for (o, od) in [(0, 0), (2, 0), (0, 2)] {
+            stage(
+                u64::from(w),
+                (n * 2, o),
+                (0, 0),
+                (out * 2, od),
+                |a, _, d| {
+                    let mut want = vec![0u8; out * 2];
+                    pixel::downscale2x_rgb565(a, w, 5, &mut want).unwrap();
+                    pie_s3::downscale2x_rgb565(a, w, 5, d).unwrap();
+                    assert_eq!(d, want, "565 {w} at +{o} -> +{od}");
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn the_block_costs_are_the_oracle_with_and_without_slack() {
+    for (sa, sb) in [(16usize, 16usize), (32, 16), (20, 33), (96, 17), (16, 96)] {
+        for (oa, ob) in [(0usize, 0usize), (0, 5), (3, 0), (9, 15)] {
+            for slack in [0usize, 4, 12, 16, 40] {
+                let len = |s: usize| 15 * s + 16 + slack;
+                let seed = (sa * 1000 + sb + oa + slack) as u64;
+                stage(seed, (len(sa), oa), (len(sb), ob), (0, 0), |a, b, _| {
+                    let why = format!("strides {sa} {sb}, +{oa} +{ob}, slack {slack}");
+                    assert_eq!(
+                        pie_s3::sad_16x16(a, sa, b, sb),
+                        block::sad_16x16(a, sa, b, sb),
+                        "16x16 {why}"
+                    );
+                    // the smaller blocks, in slices cut to their own bound
+                    let (a8, b8) = (&a[..7 * sa + 8 + slack], &b[..7 * sb + 8 + slack]);
+                    let want = block::sad_8x8(a8, sa, b8, sb);
+                    assert_eq!(pie_s3::sad_8x8(a8, sa, b8, sb), want, "8x8 {why}");
+                    let (a4, b4) = (&a[..3 * sa + 4 + slack], &b[..3 * sb + 4 + slack]);
+                    let want = block::sad_4x4(a4, sa, b4, sb);
+                    assert_eq!(pie_s3::sad_4x4(a4, sa, b4, sb), want, "4x4 {why}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_and_the_start_code_scan_are_their_definitions() {
+    for (w, h) in [(8usize, 8usize), (16, 8), (24, 40), (9, 5), (8, 3)] {
+        stage((w * h) as u64, (w * h, 0), (0, 0), (w * h, 0), |a, _, d| {
+            pie_s3::rotate90_gray8(a, w as u32, h as u32, d).unwrap();
+            for (x, y) in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+                assert_eq!(d[x * h + (h - 1 - y)], a[y * w + x], "{w}x{h} at {x},{y}");
+            }
+        });
+    }
+    let mut rng = Rng(0x0001_0000);
+    for n in 0..120usize {
+        for o in 0..16usize {
+            // the destination slot, because this one is written before the scan
+            stage(n as u64, (0, 0), (0, 0), (n, o), |_, _, d| {
+                d.fill_with(|| [0, 0, 1, 7, 9, 0xFF][rng.next() as usize % 6]);
+                let want = d.windows(3).position(|w| w == [0, 0, 1]);
+                assert_eq!(pie_s3::find_start_code3(d), want, "{n} bytes at +{o}");
+            });
+        }
+    }
+}

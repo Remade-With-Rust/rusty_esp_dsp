@@ -994,15 +994,10 @@ fn sum_sq_i16_unaligned(a: &[i16]) -> i64 {
     // windows, 24 samples.
     let body = if n < 40 { 0 } else { (n - 16) / 24 * 24 };
     let mut total: i64 = 0;
-    // A do-while loop: `bnez` tests AFTER the body, so a zero trip count
-    // wraps to 4 billion iterations and walks off the end of memory. The
-    // early guards above bound `n`, not `body`, and the two are not the same
-    // condition -- `convert_i32_to_i16_unaligned_src` passes `n >= 16` and
-    // still computes `body == 0` for every n in 16..=23. Found by a stack
-    // guard fault on chip (ledger R5), not by a test.
-    if body == 0 {
-        return 0;
-    }
+    // No `body == 0` exit here, unlike the arms that return how far they
+    // got: this one returns the SUM, so leaving early would report 24..=39
+    // samples as silence. The `while` below tests before it runs, and the
+    // tail then takes all of them.
     let mut p = a.as_ptr().cast::<u8>();
     let mut left = body / 24;
 
