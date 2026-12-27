@@ -349,9 +349,9 @@ pub fn yuyv_to_gray8(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // Same bytes selected, so the output is identical.
     let dst = &mut dst[..pixels];
     let (st, dt) = each_run(src, dst, |s: &[u8; 32], d: &mut [u8; 16]| {
-        for k in 0..16 {
-            d[k] = s[k * 2];
-        }
+        unroll!(K in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 => {
+            d[K] = s[K * 2];
+        });
     });
     for (s, d) in st.chunks_exact(2).zip(dt.iter_mut()) {
         *d = s[0];
