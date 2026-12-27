@@ -281,10 +281,7 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // FAST ARM: the destination IS u16 -- one halfword store a pixel.
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
         // FOUR macropixels. Eight measured +8.3% against a 0.0% null arm.
-        let body = pixels / 8 * 8;
-        let (sb, st) = src.split_at(body * 2);
-        let (dvb, dvt) = dv.split_at_mut(body);
-        for (s, d) in sb.chunks_exact(16).zip(dvb.chunks_exact_mut(8)) {
+        let (st, dvt) = each_run(src, dv, |s: &[u8; 16], d: &mut [u16; 8]| {
             for k in 0..4 {
                 let (i, o) = (k * 4, k * 2);
                 let c = Chroma::new(s[i + 1], s[i + 3]);
@@ -293,7 +290,7 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
                 d[o] = pack_rgb565(r0, g0, b0);
                 d[o + 1] = pack_rgb565(r1, g1, b1);
             }
-        }
+        });
         for (s, d) in st.chunks_exact(4).zip(dvt.chunks_exact_mut(2)) {
             let c = Chroma::new(s[1], s[3]);
             let [r0, g0, b0] = c.rgb(s[0]);
@@ -305,11 +302,9 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
 
     // BYTE ARM: the oracle, and the misaligned fallback.
-    // Four pixels (two macropixels) per trip. Same conversions and pack.
-    let body = pixels / 8 * 8;
-    let (sb, st) = src.split_at(body * 2);
-    let (db, dt) = dst[..pixels * 2].split_at_mut(body * 2);
-    for (s, d) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+    // Eight pixels (four macropixels) per trip. Same conversions and pack.
+    let dst = &mut dst[..pixels * 2];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 16], d: &mut [u8; 16]| {
         for (i, o) in [(0usize, 0usize), (4, 4), (8, 8), (12, 12)] {
             let c = Chroma::new(s[i + 1], s[i + 3]);
             let [r0, g0, b0] = c.rgb(s[i]);
@@ -317,7 +312,7 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
             d[o..o + 2].copy_from_slice(&pack_rgb565(r0, g0, b0).to_le_bytes());
             d[o + 2..o + 4].copy_from_slice(&pack_rgb565(r1, g1, b1).to_le_bytes());
         }
-    }
+    });
     for (s, d) in st.chunks_exact(4).zip(dt.chunks_exact_mut(4)) {
         let c = Chroma::new(s[1], s[3]);
         let [r0, g0, b0] = c.rgb(s[0]);
