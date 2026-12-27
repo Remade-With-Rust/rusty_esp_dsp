@@ -1068,19 +1068,26 @@ fn peak_abs_i16_unaligned(a: &[i16]) -> u16 {
     // from `(q0, q1) = (block k, block k+1)` they leave `(block k+3,
     // block k+4)`, with the windows landing in q0, q1, q2 in turn.
     let body = if n < 40 { 0 } else { (n - 16) / 24 * 24 };
-    let mut maxes = [0i16; 8];
-    let mut mins = [0i16; 8];
+    // The loop is a do-while, so no trips at all is not a count it can take.
+    if body == 0 {
+        return rusty_esp_dsp::sample::peak_abs_i16(a);
+    }
+    // `ee.vst.128` drops the low four bits of its address, so the lanes land
+    // BESIDE an array that is not on a 16-byte boundary.
+    #[repr(align(16))]
+    struct Q([i16; 8]);
+    let mut maxes = Q([0; 8]);
+    let mut mins = Q([0; 8]);
     let mut p = a.as_ptr().cast::<u8>();
     let mut left = body / 24;
     // SAFETY: as for `sum_sq_i16_unaligned` -- 32 bytes consumed a trip and
     // at most one block read beyond, which `UNALIGNED_TAIL` reserves. The
-    // two output buffers are 16 bytes each. q0-q4 only; SAR is restored.
+    // two output buffers are 16 aligned bytes each. q0-q4 only; SAR is restored.
     unsafe {
         core::arch::asm!(
             "rsr.sar {sar}",
             "ee.zero.q q3",                 // running lane-wise maximum
             "ee.zero.q q4",                 // running lane-wise minimum
-            "ee.ld.128.usar.ip q0, {p}, 16",
             "ee.ld.128.usar.ip q0, {p}, 16",   // sets SAR_BYTE, q0 = block k
             "ee.vld.128.ip q1, {p}, 16",       // q1 = block k+1
             "8:",
@@ -1100,8 +1107,8 @@ fn peak_abs_i16_unaligned(a: &[i16]) -> u16 {
             "wsr.sar {sar}",
             p = inout(reg) p,
             n = inout(reg) left => _,
-            mx = inout(reg) maxes.as_mut_ptr() => _,
-            mn = inout(reg) mins.as_mut_ptr() => _,
+            mx = inout(reg) maxes.0.as_mut_ptr() => _,
+            mn = inout(reg) mins.0.as_mut_ptr() => _,
             sar = out(reg) _,
             options(nostack),
         );
@@ -1109,8 +1116,8 @@ fn peak_abs_i16_unaligned(a: &[i16]) -> u16 {
 
     let mut best: u16 = 0;
     for k in 0..8 {
-        best = best.max(maxes[k].unsigned_abs());
-        best = best.max(mins[k].unsigned_abs());
+        best = best.max(maxes.0[k].unsigned_abs());
+        best = best.max(mins.0[k].unsigned_abs());
     }
     for &x in &a[body..] {
         best = best.max(x.unsigned_abs());

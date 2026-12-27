@@ -617,3 +617,28 @@ fn rotation_and_the_start_code_scan_are_their_definitions() {
         }
     }
 }
+
+#[test]
+fn peak_is_the_oracle_wherever_the_peak_is() {
+    for n in 0..140usize {
+        for o in OFFSETS {
+            stage(n as u64, (n * 2, o), (0, 0), (0, 0), |a, _, _| {
+                let a = i16s(a);
+                let want = sample::peak_abs_i16(a);
+                assert_eq!(pie_s3::peak_abs_i16(a), want, "{n} samples at +{o}");
+            });
+            // One loud sample in silence, at every position and both signs:
+            // in noise a sample that is never read hides behind another.
+            for at in 0..n.min(60) {
+                stage(0, (0, 0), (0, 0), (n * 2, o), |_, _, d| {
+                    let d = rusty_esp_core::pcm::as_i16_mut(d).unwrap();
+                    d.fill(0);
+                    d[at] = if at % 2 == 0 { i16::MIN } else { 12_345 };
+                    let want = d[at].unsigned_abs();
+                    let got = pie_s3::peak_abs_i16(d);
+                    assert_eq!(got, want, "{n} samples at +{o}, loud at {at}");
+                });
+            }
+        }
+    }
+}
