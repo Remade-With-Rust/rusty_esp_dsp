@@ -475,9 +475,9 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
             let mut c1 = r1.chunks_exact(8);
             let mut cd = drow.chunks_exact_mut(4);
             for ((s0, s1), d) in c0.by_ref().zip(c1.by_ref()).zip(cd.by_ref()) {
-                for k in 0..4 {
-                    d[k] = mean4_rgb565([s0[k * 2], s0[k * 2 + 1], s1[k * 2], s1[k * 2 + 1]]);
-                }
+                unroll!(K in 0 1 2 3 => {
+                    d[K] = mean4_rgb565([s0[K * 2], s0[K * 2 + 1], s1[K * 2], s1[K * 2 + 1]]);
+                });
             }
             for ((s0, s1), d) in c0
                 .remainder()
