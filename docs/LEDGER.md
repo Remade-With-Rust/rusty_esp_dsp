@@ -1806,7 +1806,7 @@ verdict above rests on the **same-build** A/B instead (§12).
 
 **Instrument.** An RV32IMAC interpreter that counts instructions exactly, on
 the real consumers: the CSI chain of `rusty_esp_signal-core` (1,300 frames),
-the voice chain of `rusty_esp_audio-core` (60 blocks), the capture firmware's
+the voice chain of `rusty_esp_audio-core` (60 blocks), the camera bench's
 pixel pass at 96x96 and 320x240, odd sizes and slid buffers, level blocks of
 0 to 1,024 samples, sample conversion, block costs. Every run prints a hash of
 its outputs; none moved. Counts are not cycles, and the PIE twins were not
@@ -1824,6 +1824,15 @@ those two decide.
 | levels, 0..1024 samples | 235,253 | 184,288 | **-21.7%** | -18.5% | -10.7% |
 | sample conversion | 1,251,940 | 1,251,940 | **+0.0%** | +0.0% | +0.0% |
 | block costs | 102,298 | 102,298 | **+0.0%** | +0.0% | +0.0% |
+
+**What the camera rows are.** `pixel_pass` in the `xiao-s3-sense-idf-capture`
+firmware is an on-device benchmark: it runs once, on one 96x96 frame, and
+prints microseconds per conversion. No firmware or library in the family calls
+these conversions on a product path today; they are public API, re-exported by
+`rusty_esp_image-core::ops`. So a camera row says what a user of that API saves
+and nothing about a device in the field. The CSI and voice rows are product
+paths: the estimators in the generated CSI firmwares, and the microphone
+firmware with its AGC and VAD.
 
 ### The wins, one commit each
 
@@ -1887,8 +1896,13 @@ and its sweeps are their regression tests; each failed before its fix.
 
 - `sum_sq_i16` of 24 to 39 samples off a 16-byte boundary returned 0: R5's
   do-while guard, in the one arm that returns the sum and not a count.
-- `peak_abs_i16` off a boundary ran on through memory at the same lengths, and
-  stored its lanes to locals that nothing had aligned.
+- `peak_abs_i16` off a boundary had three faults. The worst gave a wrong level
+  in ordinary blocks: a duplicated load skipped the first vector, so in every
+  unaligned block of 40 samples or more a peak among the first samples was
+  missed (40 samples at +2, loud only at sample 0, read 0). It also ran on
+  through memory at 24 to 39 samples, and stored its lanes to locals that
+  nothing had aligned. The commit that fixed it (`9d927df`) calls that load
+  only superfluous; this entry is the correct account.
 - `mono_to_stereo_i16` of 16 to 23 samples ran off its buffers: the R5 defect
   in a sixth kernel.
 - `gain_i16` at q15 = 65,536 and up wrapped to the other sign instead of
