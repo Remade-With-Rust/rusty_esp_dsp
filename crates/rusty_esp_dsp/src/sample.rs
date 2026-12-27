@@ -50,12 +50,16 @@ fn dot_wide(a: &[i16], b: &[i16]) -> i64 {
 /// [`dot_i16`] with no 64-bit add per sample: on a 32-bit core that is five
 /// instructions (the sign word, two adds, the carry test and its add).
 /// Instead one accumulator keeps the total modulo `2^32` and the other sums
-/// each product shifted right by 16.
+/// the high halves, one for each PAIR of products.
 ///
-/// Every shift drops between 0 and `2^16 - 1`, so over a run of `n` products
-/// `high · 2^16 <= total < high · 2^16 + n · 2^16`. With `n <= 2^15` that
+/// A pair lies in `-2^31 + 2^16 ..= 2^31`: it leaves `i32` at the top end
+/// only, when all four samples are `i16::MIN`. The pair LESS ONE always fits,
+/// and wrapping gives it exactly. Shifting that right by 16 drops between 1
+/// and `2^16` from the pair, and shifting a single product (the tail) drops
+/// less than `2^16`. So over a run of `n` products
+/// `high · 2^16 <= total <= high · 2^16 + n · 2^16`. With `n <= 2^15` that
 /// leaves a range of `2^31`, inside which the low word picks out one value:
-/// the exact total. `high` cannot overflow (`2^15 · 2^14 = 2^29`).
+/// the exact total. `high` cannot overflow (`2^15 · 2^15 = 2^30`).
 fn dot_narrow(a: &[i16], b: &[i16]) -> i64 {
     let mut total = 0i64;
     for (a, b) in a.chunks(DOT_RUN).zip(b.chunks(DOT_RUN)) {
@@ -67,9 +71,9 @@ fn dot_narrow(a: &[i16], b: &[i16]) -> i64 {
             let p1 = i32::from(x[1]) * i32::from(y[1]);
             let p2 = i32::from(x[2]) * i32::from(y[2]);
             let p3 = i32::from(x[3]) * i32::from(y[3]);
-            low = low.wrapping_add(p0).wrapping_add(p1);
-            low = low.wrapping_add(p2).wrapping_add(p3);
-            high += (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
+            let (q0, q1) = (p0.wrapping_add(p1), p2.wrapping_add(p3));
+            low = low.wrapping_add(q0).wrapping_add(q1);
+            high += (q0.wrapping_sub(1) >> 16) + (q1.wrapping_sub(1) >> 16);
         }
         for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
             let p = i32::from(x) * i32::from(y);
@@ -245,7 +249,7 @@ mod tests {
         // every pairing of extremes, on both sides of a run
         let ends = [i16::MIN, -1, 0, 1, i16::MAX];
         let run = DOT_RUN;
-        for n in [0, 1, 3, 4, 5, 200, run - 1, run, run + 1, 3 * run + 7] {
+        for n in (0..18).chain([200, run - 1, run, run + 1, 3 * run + 7]) {
             for &x in &ends {
                 for &y in &ends {
                     agree(&std::vec![x; n], &std::vec![y; n]);
