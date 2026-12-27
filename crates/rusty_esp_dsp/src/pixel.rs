@@ -38,26 +38,39 @@ pub const fn unpack_rgb565(p: u16) -> [u8; 3] {
     ]
 }
 
-/// One RGB565 channel widened to 8 bits, top bits replicated into the low
-/// bits — exactly the per-channel arithmetic of [`unpack_rgb565`], but taken
-/// straight from the packed pixel and already widened, so a caller that wants
-/// one channel of several pixels never materialises the `[u8; 3]`s.
-#[inline]
-const fn r5to8(p: u16) -> u32 {
-    let v = ((p >> 11) & 0x1F) as u32;
-    (v << 3) | (v >> 2)
-}
+/// The three channels of an RGB565 pixel spread through one word with room
+/// above each: blue at bit 0, red at bit 11, green at bit 21.
+const SPREAD: u32 = 0x07E0_F81F;
 
+/// The rounded per-channel mean of four RGB565 pixels, each channel widened
+/// to 8 bits (top bits replicated, as [`unpack_rgb565`]) before the mean and
+/// packed again after it, all three channels in one word.
+///
+/// Widening `v` from 5 bits is `8v + (v >> 2)` and from 6 bits
+/// `4v + (v >> 4)`. Summed over four pixels, `Σ(v >> 2)` is `Σv` less the
+/// sum of the low two bits, over four, with nothing left over; that is what
+/// `high` holds. The widened sum plus the rounding 2 is at most 1 022, ten
+/// bits, and the fields sit eleven apart, so no channel reaches the next.
+/// Dividing by 4 and packing keeps bits 5..=9 of red and blue, 4..=9 of
+/// green.
 #[inline]
-const fn g6to8(p: u16) -> u32 {
-    let v = ((p >> 5) & 0x3F) as u32;
-    (v << 2) | (v >> 4)
-}
+const fn mean4_rgb565(q: [u16; 4]) -> u16 {
+    /// Bits of a channel the widening does NOT replicate: two of blue and
+    /// red, four of green.
+    const LOW: u32 = 3 | 3 << 11 | 15 << 21;
+    /// Red and blue, whose sums carry 8v at their own position; green's 4v
+    /// lands one bit up from there.
+    const RED_BLUE: u32 = 0x001F_FFFF;
+    const ROUND: u32 = 2 | 2 << 11 | 2 << 22;
 
-#[inline]
-const fn b5to8(p: u16) -> u32 {
-    let v = (p & 0x1F) as u32;
-    (v << 3) | (v >> 2)
+    const fn spread(p: u16) -> u32 {
+        (p as u32 | (p as u32) << 16) & SPREAD
+    }
+    let (a, b, c, d) = (spread(q[0]), spread(q[1]), spread(q[2]), spread(q[3]));
+    let sum = a + b + c + d;
+    let high = sum - ((a & LOW) + (b & LOW) + (c & LOW) + (d & LOW));
+    let t = (sum << 3) + ((high & RED_BLUE) >> 2) + ((high & !RED_BLUE) >> 3) + ROUND;
+    ((t >> 5 & 0xF81F) | (t >> 21 & 0x07E0)) as u16
 }
 
 /// What a YUYV macropixel's one chroma pair adds to each of its two lumas
@@ -403,12 +416,7 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
             let mut cd = drow.chunks_exact_mut(4);
             for ((s0, s1), d) in c0.by_ref().zip(c1.by_ref()).zip(cd.by_ref()) {
                 for k in 0..4 {
-                    let (q0, q1) = (s0[k * 2], s0[k * 2 + 1]);
-                    let (q2, q3) = (s1[k * 2], s1[k * 2 + 1]);
-                    let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-                    let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-                    let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-                    d[k] = pack_rgb565(r, g, b);
+                    d[k] = mean4_rgb565([s0[k * 2], s0[k * 2 + 1], s1[k * 2], s1[k * 2 + 1]]);
                 }
             }
             for ((s0, s1), d) in c0
@@ -417,14 +425,7 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
                 .zip(c1.remainder().chunks_exact(2))
                 .zip(cd.into_remainder().iter_mut())
             {
-                // Keep the four PACKED pixels live and widen one channel at a
-                // time, exactly as the byte arm does -- unpacking all four
-                // first spills the register window.
-                let (q0, q1, q2, q3) = (s0[0], s0[1], s1[0], s1[1]);
-                let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-                let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-                let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-                *d = pack_rgb565(r, g, b);
+                *d = mean4_rgb565([s0[0], s0[1], s1[0], s1[1]]);
             }
         }
         return Ok(out);
@@ -442,20 +443,11 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
             .zip(r1.chunks_exact(4))
             .zip(drow.chunks_exact_mut(2))
         {
-            // Keep the four PACKED pixels live and widen one channel at a
-            // time. Unpacking all four into `[u8; 3]` first put twelve values
-            // plus three iterators live at once, far past the usable Xtensa
-            // register window, and the loop spilled: 30 stores per output
-            // pixel where the algorithm needs two. Same per-channel
-            // arithmetic and rounding, so the output bytes are identical.
             let q0 = u16::from_le_bytes([s0[0], s0[1]]);
             let q1 = u16::from_le_bytes([s0[2], s0[3]]);
             let q2 = u16::from_le_bytes([s1[0], s1[1]]);
             let q3 = u16::from_le_bytes([s1[2], s1[3]]);
-            let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-            let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-            let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-            d.copy_from_slice(&pack_rgb565(r, g, b).to_le_bytes());
+            d.copy_from_slice(&mean4_rgb565([q0, q1, q2, q3]).to_le_bytes());
         }
     }
     Ok(out)
@@ -486,6 +478,43 @@ mod tests {
     fn clamp_is_clamp() {
         for v in (-70_000..70_000).chain([i32::MIN, i32::MAX]) {
             assert_eq!(i32::from(clamp(v)), v.clamp(0, 255), "{v}");
+        }
+    }
+
+    /// What `mean4_rgb565` replaced, one channel at a time.
+    fn mean4_by_channel(q: [u16; 4]) -> u16 {
+        let px = q.map(unpack_rgb565);
+        let m = |c: usize| ((px.iter().map(|p| u32::from(p[c])).sum::<u32>() + 2) / 4) as u8;
+        pack_rgb565(m(0), m(1), m(2))
+    }
+
+    #[test]
+    fn mean4_is_the_per_channel_mean() {
+        // Each channel alone, every multiset of four levels.
+        for (shift, top) in [(0u32, 32u16), (11, 32), (5, 64)] {
+            for a in 0..top {
+                for b in 0..=a {
+                    for c in 0..=b {
+                        for d in 0..=c {
+                            let q = [a << shift, b << shift, c << shift, d << shift];
+                            assert_eq!(mean4_rgb565(q), mean4_by_channel(q), "{q:04x?}");
+                        }
+                    }
+                }
+            }
+        }
+        // All three together: noise, with full-scale pixels mixed in so the
+        // fields reach their largest sums side by side.
+        let mut s = 0x565_565u64;
+        for i in 0..400_000u32 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mut q: [u16; 4] = core::array::from_fn(|k| (s >> (16 * k)) as u16);
+            for (k, p) in q.iter_mut().enumerate() {
+                if i >> k & 1 == 1 {
+                    *p = 0xFFFF;
+                }
+            }
+            assert_eq!(mean4_rgb565(q), mean4_by_channel(q), "{q:04x?}");
         }
     }
 
