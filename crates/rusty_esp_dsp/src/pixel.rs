@@ -18,6 +18,19 @@ use rusty_esp_core::pcm::{as_i32, as_u16, as_u16_mut};
 
 use crate::{expect_image, expect_len};
 
+/// `$body` once per listed constant. A counted loop over an index is left as
+/// a loop at `opt-level = "s"` and `"z"`, which is what most firmwares ship:
+/// the counter and the scaled index then run per pixel, and over a slice the
+/// index is checked per pixel too. Written out, every index is a constant.
+macro_rules! unroll {
+    ($k:ident in $($n:literal)* => $body:block) => {
+        $({
+            const $k: usize = $n;
+            $body
+        })*
+    };
+}
+
 /// Pack an RGB888 pixel as little-endian RGB565.
 #[must_use]
 pub const fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
@@ -212,9 +225,9 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // be viewed, so only the write side moves.
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
         let (st, dvt) = each_run(src, dv, |s: &[u8; 48], d: &mut [u16; 16]| {
-            for k in 0..16 {
-                d[k] = pack_rgb565(s[k * 3], s[k * 3 + 1], s[k * 3 + 2]);
-            }
+            unroll!(K in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 => {
+                d[K] = pack_rgb565(s[K * 3], s[K * 3 + 1], s[K * 3 + 2]);
+            });
         });
         for (s, d) in st.chunks_exact(3).zip(dvt.iter_mut()) {
             *d = pack_rgb565(s[0], s[1], s[2]);
