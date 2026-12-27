@@ -53,20 +53,28 @@ pub const fn isqrt(v: u32) -> u32 {
             ROOT_X16[(v >> 8) as usize & 255] as u32
         }
     } else {
-        // Shift `v` down by an even amount until 64 <= n < 256.
-        let (mut n, mut s) = (v >> 10, 1u32);
-        if n >= 1 << 14 {
-            n >>= 8;
-            s += 4;
-        }
-        if n >= 1 << 10 {
-            n >>= 4;
-            s += 2;
-        }
-        if n >= 1 << 8 {
-            n >>= 2;
-            s += 1;
-        }
+        // `n` is the top of `v` after an even shift, 64 <= n < 256. The size
+        // is looked for from the top: a mean unit vector of `radar::phase`
+        // sits just under 2^30, and shifting `v` down in steps of 8, 4 and 2
+        // cost every value the same twenty-odd instructions.
+        let s = if v >= 1 << 30 {
+            8
+        } else if v >= 1 << 28 {
+            7
+        } else if v >= 1 << 26 {
+            6
+        } else if v >= 1 << 24 {
+            5
+        } else if v >= 1 << 22 {
+            4
+        } else if v >= 1 << 20 {
+            3
+        } else if v >= 1 << 18 {
+            2
+        } else {
+            1
+        };
+        let n = v >> (8 + 2 * s);
         let x = (ROOT_X16[n as usize & 255] as u32) << s;
         (x + v / x) / 2
     };
@@ -117,6 +125,15 @@ mod tests {
             assert!(r * r <= v && (r + 1) * (r + 1) > v, "v={v} r={r}");
         }
         assert_eq!(isqrt(u32::MAX), 65_535);
+        // both sides of every size the shift is chosen by, and its middle
+        for b in 16..32u32 {
+            for v in (1u32 << b) - 300..(1 << b) + 300 {
+                let (lo, r) = (u64::from(isqrt(v)), u64::from(v));
+                assert!(lo * lo <= r && (lo + 1) * (lo + 1) > r, "v={v}");
+            }
+            let v = (1u32 << b) + (1 << (b - 1));
+            assert_eq!(isqrt(v), isqrt_restoring(v), "v={v}");
+        }
 
         // The seed changed (2026-09-19), so sweep hard: a seed that is ever
         // BELOW sqrt(v) makes Newton converge to the wrong value, and it
