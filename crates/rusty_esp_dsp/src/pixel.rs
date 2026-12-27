@@ -16,7 +16,7 @@ use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::frame::{Geometry, PixelFormat};
 use rusty_esp_core::pcm::{as_u16, as_u16_mut};
 
-use crate::expect_len;
+use crate::{expect_image, expect_len};
 
 /// Pack an RGB888 pixel as little-endian RGB565.
 #[must_use]
@@ -282,7 +282,7 @@ pub fn yuyv_to_gray8(src: &[u8], dst: &mut [u8]) -> Result<usize> {
 /// Returns the output geometry.
 pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<Geometry> {
     let (w, h) = (width as usize, height as usize);
-    expect_len(src, w * h)?;
+    expect_image(src, w, h, 1)?;
     let (ow, oh) = (w / 2, h / 2);
     let out = Geometry::new(ow as u32, oh as u32, PixelFormat::Gray8)?;
     expect_len(dst, ow * oh)?;
@@ -330,7 +330,7 @@ pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) ->
 /// 2× box downscale of an RGB565 (LE) image, per channel.
 pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<Geometry> {
     let (w, h) = (width as usize, height as usize);
-    expect_len(src, w * h * 2)?;
+    expect_image(src, w, h, 2)?;
     let (ow, oh) = (w / 2, h / 2);
     let out = Geometry::new(ow as u32, oh as u32, PixelFormat::Rgb565)?;
     expect_len(dst, ow * oh * 2)?;

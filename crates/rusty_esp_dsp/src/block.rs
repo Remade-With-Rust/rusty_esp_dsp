@@ -14,12 +14,12 @@
 
 use rusty_esp_core::error::Result;
 
-use crate::expect_len;
+use crate::expect_rows;
 
 #[inline]
 fn sad<const W: usize, const H: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
-    expect_len(a, (H - 1) * sa + W)?;
-    expect_len(b, (H - 1) * sb + W)?;
+    expect_rows(a, H, sa, W)?;
+    expect_rows(b, H, sb, W)?;
     // TWO REFUTATIONS, both measured on a XIAO ESP32-S3 (2026-09-19). Leave
     // this loop alone unless you have new evidence.
     //
@@ -75,8 +75,8 @@ pub fn sad_16x16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
 
 /// The 4×4 residual `a − b`, row-major, as the transform wants it.
 pub fn residual_4x4(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<[i32; 16]> {
-    expect_len(a, 3 * sa + 4)?;
-    expect_len(b, 3 * sb + 4)?;
+    expect_rows(a, 4, sa, 4)?;
+    expect_rows(b, 4, sb, 4)?;
     let mut out = [0i32; 16];
     for r in 0..4 {
         for c in 0..4 {

@@ -48,7 +48,7 @@
 //! non-negative, zip against a ZERO register instead and skip the compare.
 
 use rusty_esp_core::error::{Error, Result};
-use rusty_esp_dsp::expect_len_pub as expect_len;
+use rusty_esp_dsp::{expect_image, expect_len_pub as expect_len, expect_rows};
 
 /// True when `p` sits on a 16-byte boundary, which `ee.vld/vst.128` require.
 #[inline]
@@ -272,8 +272,8 @@ pub fn peak_abs_i16(a: &[i16]) -> u16 {
 #[allow(unsafe_code)]
 pub fn sad_16x16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
     // The oracle's own bounds, in its order.
-    expect_len(a, 15 * sa + 16)?;
-    expect_len(b, 15 * sb + 16)?;
+    expect_rows(a, 16, sa, 16)?;
+    expect_rows(b, 16, sb, 16)?;
     if sa % 16 != 0 || sb % 16 != 0 || !aligned16(a.as_ptr()) || !aligned16(b.as_ptr()) {
         // Not the oracle any more: the unaligned idiom reaches a block at
         // ANY position, which in a motion search is all of them.
@@ -286,7 +286,7 @@ pub fn sad_16x16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
     let mut acc_hi = Q([0; 8]);
     let pa = a.as_ptr();
     let pb = b.as_ptr();
-    // SAFETY: `expect_len` above guarantees 15*stride+16 readable bytes from
+    // SAFETY: `expect_rows` above guarantees 15*stride+16 readable bytes from
     // each base, and the loop reads exactly 16 bytes at `base + r*stride` for
     // r in 0..16. Both bases and both strides are 16-byte aligned, which is
     // what `ee.vld.128` requires. q0-q6 are the only vector registers used.
@@ -353,8 +353,8 @@ pub fn sad_16x16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
 /// otherwise the oracle runs. Eight rows of at most 255 is 2 040 a lane.
 #[allow(unsafe_code)]
 pub fn sad_8x8(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
-    expect_len(a, 7 * sa + 8)?;
-    expect_len(b, 7 * sb + 8)?;
+    expect_rows(a, 8, sa, 8)?;
+    expect_rows(b, 8, sb, 8)?;
     // The vector load takes 16 bytes from the last row's start, which the
     // contract does not promise; require the slack explicitly.
     if sa % 16 != 0
@@ -828,7 +828,7 @@ pub fn stereo_to_mono_i16(src: &[i16], dst: &mut [i16]) {
 pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<(), ()> {
     let (w, h) = (width as usize, height as usize);
     let (ow, oh) = (w / 2, h / 2);
-    if src.len() < w * h || dst.len() < ow * oh {
+    if expect_image(src, w, h, 1).is_err() || dst.len() < ow * oh {
         return Err(());
     }
 
@@ -2407,7 +2407,7 @@ fn convert_i32_to_i24in32_unaligned_src(src: &[i32], dst: &mut [i32]) -> usize {
 #[allow(unsafe_code)]
 pub fn rotate90_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<(), ()> {
     let (w, h) = (width as usize, height as usize);
-    if src.len() < w * h || dst.len() < w * h {
+    if expect_image(src, w, h, 1).is_err() || dst.len() < w * h {
         return Err(());
     }
     if w == 0 || h == 0 {
@@ -2540,8 +2540,8 @@ pub fn rotate90_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Re
 /// because a row read is now exactly the four bytes the row has.
 #[allow(unsafe_code)]
 pub fn sad_4x4(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
-    expect_len(a, 3 * sa + 4)?;
-    expect_len(b, 3 * sb + 4)?;
+    expect_rows(a, 4, sa, 4)?;
+    expect_rows(b, 4, sb, 4)?;
     if a.len() < 3 * sa + 16
         || b.len() < 3 * sb + 16
         || sa % 16 != 0
@@ -2557,7 +2557,7 @@ pub fn sad_4x4(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
     let mut acc = Q([0; 8]);
     let mut pa = a.as_ptr();
     let mut pb = b.as_ptr();
-    // SAFETY: `expect_len` guarantees `3*stride + 4` readable bytes from
+    // SAFETY: `expect_rows` guarantees `3*stride + 4` readable bytes from
     // each base, and the block reads exactly four at `base + r*stride` for
     // r in 0..4 -- the last of them ending at `3*stride + 4`. Both bases are
     // 16-byte aligned and both strides are multiples of 16, so every `l32i`
@@ -2664,7 +2664,7 @@ pub fn sad_4x4(a: &[u8], sa: usize, b: &[u8], sb: usize) -> Result<u32> {
 pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<(), ()> {
     let (w, h) = (width as usize, height as usize);
     let (ow, oh) = (w / 2, h / 2);
-    if src.len() < w * h * 2 || dst.len() < ow * oh * 2 {
+    if expect_image(src, w, h, 2).is_err() || dst.len() < ow * oh * 2 {
         return Err(());
     }
 
