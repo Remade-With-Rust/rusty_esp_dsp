@@ -4,36 +4,78 @@
 //! 2026-09-02), where it turns a CSI subcarrier's `i² + q²` into an
 //! amplitude without a float.
 
+/// `16 · sqrt(n + 1)`, rounded down below the next square: the largest `t`
+/// with `t² < 256 · (n + 1)`. So for any `v` whose top bits are `n`, the
+/// entry scaled back up is at or above `floor(sqrt(v))`, and never by much.
+const ROOT_X16: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut n = 0usize;
+    let mut r = 0u32;
+    while n < 256 {
+        while (r + 1) * (r + 1) < 256 * (n as u32 + 1) {
+            r += 1;
+        }
+        t[n] = r as u8;
+        n += 1;
+    }
+    t
+};
+
 /// Integer square root, `floor(sqrt(v))`.
+///
+/// A candidate that is never low, then a step down while it is high. That is
+/// the whole correctness argument: every arm below only has to promise
+/// `c >= floor(sqrt(v))`.
+///
+/// - Under `2^16` (a CSI subcarrier's `16·(i² + q²)`, mostly) the candidate
+///   is one table read and no division.
+/// - Above it the table seeds ONE step of Newton's `(x + v / x) / 2`, which
+///   is at or above the floor for any positive `x` (the arithmetic mean is
+///   at least the geometric one) and lands within two of it from a seed this
+///   close.
+///
+/// Before 2026-12 the seed was a power of two out of `leading_zeros`. The
+/// RISC-V parts have no count-leading-zeros instruction, so that call alone
+/// was about thirty instructions, and a seed that loose takes three to five
+/// divisions to come down, the last of them only to see that it is done.
 #[must_use]
 pub const fn isqrt(v: u32) -> u32 {
-    if v < 2 {
-        return v;
+    let mut c = if v < 1 << 16 {
+        if v < 1 << 8 {
+            // exact: the root is constant from `v` up to the next integer
+            return (ROOT_X16[v as usize] >> 4) as u32;
+        }
+        if v < 1 << 12 {
+            (ROOT_X16[(v >> 4) as usize & 255] >> 2) as u32
+        } else if v < 1 << 14 {
+            (ROOT_X16[(v >> 6) as usize & 255] >> 1) as u32
+        } else {
+            ROOT_X16[(v >> 8) as usize & 255] as u32
+        }
+    } else {
+        // Shift `v` down by an even amount until 64 <= n < 256.
+        let (mut n, mut s) = (v >> 10, 1u32);
+        if n >= 1 << 14 {
+            n >>= 8;
+            s += 4;
+        }
+        if n >= 1 << 10 {
+            n >>= 4;
+            s += 2;
+        }
+        if n >= 1 << 8 {
+            n >>= 2;
+            s += 1;
+        }
+        let x = (ROOT_X16[n as usize & 255] as u32) << s;
+        (x + v / x) / 2
+    };
+    // `c² > v`, written so that `c = 65 536`, whose square wraps to zero,
+    // reads as too high as well.
+    while c.wrapping_mul(c).wrapping_sub(1) >= v {
+        c -= 1;
     }
-    // Seed with a power of two just above sqrt(v) instead of with v itself.
-    // Newton's iteration descends monotonically to floor(sqrt(v)) from ANY
-    // start at or above sqrt(v), so the answer is unchanged -- but starting
-    // at v spent roughly log2(v) iterations, each one a 32-bit DIVIDE, just
-    // halving its way down to the right magnitude. `bits` significant bits
-    // means v < 2^bits, so x0 = 2^ceil(bits/2) has x0^2 >= 2^bits > v.
-    // REFUTED, measured worse, reverted. The seed must be at or above
-    // sqrt(v) -- Newton descends monotonically to the floor from there, and
-    // from BELOW it can stop one short -- and `1 << ((bits + 1) / 2)` is
-    // tight for even `bits` and a factor of two loose for odd ones. Closing
-    // that with `if bits & 1 == 0 { 1 << h } else { 3 << (h - 1) }` (valid,
-    // since 1.5 > sqrt(2), and exhaustively proven identical over all 2^32
-    // inputs) measured **+15.2%** against a 1.6% null arm on an ESP32-S3,
-    // 2026-09-19. A branch and a two-operation shift on EVERY call cost more
-    // than the one divide they save on HALF of them. The cheapest seed wins
-    // on a kernel whose body is four instructions.
-    let bits = 32 - v.leading_zeros();
-    let mut x = 1u32 << bits.div_ceil(2);
-    let mut y = (x + v / x) / 2;
-    while y < x {
-        x = y;
-        y = (x + v / x) / 2;
-    }
-    x
+    c
 }
 
 /// `floor(sqrt(v))` again, by restoring binary long division: two bits of
