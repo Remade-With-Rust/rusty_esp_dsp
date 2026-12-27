@@ -142,26 +142,17 @@ pub fn sum_sq_i16_le(samples: &[u8]) -> (i64, usize) {
 
 /// The largest magnitude in the block (`32 768` for `i16::MIN`).
 ///
-/// Four independent running maxima for the same reason as [`dot_i16`]'s four
-/// accumulators: `max` is associative and commutative, so the answer is
-/// identical, but one running maximum is a loop-carried dependency.
+/// The magnitude of the block is the magnitude of its highest or of its
+/// lowest sample, so the two extremes are carried and the absolute value is
+/// taken once, at the end, instead of per sample.
 #[must_use]
 pub fn peak_abs_i16(a: &[i16]) -> u16 {
-    // EIGHT lanes: eight u16 maxima fit the register window where eight i64
-    // accumulators do not, so this wins (-9.0%) where the same widening LOSES
-    // on dot_i16 and sum_sq_i16.
-    let mut m = [0u16; 8];
-    let mut c = a.chunks_exact(8);
-    for x in c.by_ref() {
-        for k in 0..8 {
-            m[k] = m[k].max(x[k].unsigned_abs());
-        }
+    let (mut hi, mut lo) = (0i16, 0i16);
+    for &x in a {
+        hi = hi.max(x);
+        lo = lo.min(x);
     }
-    let mut best = m.iter().copied().fold(0u16, u16::max);
-    for &x in c.remainder() {
-        best = best.max(x.unsigned_abs());
-    }
-    best
+    hi.unsigned_abs().max(lo.unsigned_abs())
 }
 
 /// Level in dBFS from a mean square of `i16` samples, the float tail of
