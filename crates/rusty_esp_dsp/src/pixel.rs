@@ -121,6 +121,34 @@ fn clamp(v: i32) -> u8 {
     }
 }
 
+/// Hand `f` one run of `N` source items and `M` destination items at a time,
+/// for as long as both slices hold one; returns what is left of each.
+///
+/// The runs are ARRAYS, and that is the point. `chunks_exact(N)` yields
+/// slices, and at `opt-level = "s"` and `"z"`, which is what most firmwares
+/// ship, the zip that pairs two of them is a call: the chunk lengths go
+/// through memory, come back as unknowns, and every index into a chunk is
+/// checked again. An array's length is in its type.
+#[inline(always)]
+fn each_run<'s, 'd, S, D, const N: usize, const M: usize>(
+    mut src: &'s [S],
+    mut dst: &'d mut [D],
+    mut f: impl FnMut(&[S; N], &mut [D; M]),
+) -> (&'s [S], &'d mut [D]) {
+    while let Some((s, rest)) = src.split_first_chunk() {
+        if dst.len() < M {
+            break;
+        }
+        let Some((d, room)) = core::mem::take(&mut dst).split_first_chunk_mut() else {
+            break;
+        };
+        f(s, d);
+        src = rest;
+        dst = room;
+    }
+    (src, dst)
+}
+
 /// RGB565 (LE) → RGB888. `src` holds `pixels × 2` bytes, `dst` `pixels × 3`.
 pub fn rgb565_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     if src.len() % 2 != 0 {
@@ -183,14 +211,11 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // the byte path needs two. The source is three bytes a pixel and cannot
     // be viewed, so only the write side moves.
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
-        let body = pixels / 16 * 16;
-        let (sb, st) = src.split_at(body * 3);
-        let (dvb, dvt) = dv.split_at_mut(body);
-        for (s, d) in sb.chunks_exact(48).zip(dvb.chunks_exact_mut(16)) {
+        let (st, dvt) = each_run(src, dv, |s: &[u8; 48], d: &mut [u16; 16]| {
             for k in 0..16 {
                 d[k] = pack_rgb565(s[k * 3], s[k * 3 + 1], s[k * 3 + 2]);
             }
-        }
+        });
         for (s, d) in st.chunks_exact(3).zip(dvt.iter_mut()) {
             *d = pack_rgb565(s[0], s[1], s[2]);
         }
@@ -198,11 +223,9 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
 
     // BYTE ARM: the oracle, and the misaligned fallback.
-    // Four pixels per trip, as in rgb565_to_rgb888. Same pack.
-    let body = pixels / 8 * 8;
-    let (sb, st) = src.split_at(body * 3);
-    let (db, dt) = dst[..pixels * 2].split_at_mut(body * 2);
-    for (s, d) in sb.chunks_exact(24).zip(db.chunks_exact_mut(16)) {
+    // Eight pixels per trip, as in rgb565_to_rgb888. Same pack.
+    let dst = &mut dst[..pixels * 2];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 24], d: &mut [u8; 16]| {
         d[0..2].copy_from_slice(&pack_rgb565(s[0], s[1], s[2]).to_le_bytes());
         d[2..4].copy_from_slice(&pack_rgb565(s[3], s[4], s[5]).to_le_bytes());
         d[4..6].copy_from_slice(&pack_rgb565(s[6], s[7], s[8]).to_le_bytes());
@@ -211,7 +234,7 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         d[10..12].copy_from_slice(&pack_rgb565(s[15], s[16], s[17]).to_le_bytes());
         d[12..14].copy_from_slice(&pack_rgb565(s[18], s[19], s[20]).to_le_bytes());
         d[14..16].copy_from_slice(&pack_rgb565(s[21], s[22], s[23]).to_le_bytes());
-    }
+    });
     for (s, d) in st.chunks_exact(3).zip(dt.chunks_exact_mut(2)) {
         d.copy_from_slice(&pack_rgb565(s[0], s[1], s[2]).to_le_bytes());
     }
