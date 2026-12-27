@@ -9,21 +9,28 @@
 
 pub mod pcm;
 
+/// Samples per run of [`dot_narrow`]'s two 32-bit accumulators.
+const DOT_RUN: usize = 1 << 15;
+
 /// `Σ a[i] · b[i]` over the shorter of the two slices, exact in `i64`.
 ///
-/// The PRODUCT is formed in `i32` and only then widened: two `i16`s multiply
-/// to at most `32 768 · 32 768 = 2^30`, which is exact in `i32`, so the value
-/// is identical — but a 32-bit core does it in one `mull` instead of the
-/// multi-instruction 64×64 sequence `i64 · i64` compiles to. The ACCUMULATOR
-/// stays `i64`, which is where the range is genuinely needed.
-/// Four independent accumulators, because a single `acc += ...` chain is a
-/// loop-carried dependency: each add waits on the previous one, and an
-/// in-order core stalls on it. Integer addition is associative and the i64
-/// accumulators cannot overflow here, so the total is identical.
+/// The PRODUCT is formed in `i32`: two `i16`s multiply to at most
+/// `32 768 · 32 768 = 2^30`. The TOTAL needs 64 bits. A 64-bit core adds it
+/// up directly; a 32-bit core does not have to pay for that per sample.
 #[must_use]
 pub fn dot_i16(a: &[i16], b: &[i16]) -> i64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
+    if cfg!(target_pointer_width = "64") {
+        dot_wide(a, b)
+    } else {
+        dot_narrow(a, b)
+    }
+}
+
+/// [`dot_i16`] with four independent `i64` accumulators, which break the
+/// loop-carried chain. The definition [`dot_narrow`] is tested against.
+fn dot_wide(a: &[i16], b: &[i16]) -> i64 {
     let (mut a0, mut a1, mut a2, mut a3) = (0i64, 0i64, 0i64, 0i64);
     let mut ca = a.chunks_exact(4);
     let mut cb = b.chunks_exact(4);
@@ -38,6 +45,41 @@ pub fn dot_i16(a: &[i16], b: &[i16]) -> i64 {
         tail += i64::from(i32::from(x) * i32::from(y));
     }
     (a0 + a1) + (a2 + a3) + tail
+}
+
+/// [`dot_i16`] with no 64-bit add per sample: on a 32-bit core that is five
+/// instructions (the sign word, two adds, the carry test and its add).
+/// Instead one accumulator keeps the total modulo `2^32` and the other sums
+/// each product shifted right by 16.
+///
+/// Every shift drops between 0 and `2^16 - 1`, so over a run of `n` products
+/// `high · 2^16 <= total < high · 2^16 + n · 2^16`. With `n <= 2^15` that
+/// leaves a range of `2^31`, inside which the low word picks out one value:
+/// the exact total. `high` cannot overflow (`2^15 · 2^14 = 2^29`).
+fn dot_narrow(a: &[i16], b: &[i16]) -> i64 {
+    let mut total = 0i64;
+    for (a, b) in a.chunks(DOT_RUN).zip(b.chunks(DOT_RUN)) {
+        let (mut low, mut high) = (0i32, 0i32);
+        let mut ca = a.chunks_exact(4);
+        let mut cb = b.chunks_exact(4);
+        for (x, y) in ca.by_ref().zip(cb.by_ref()) {
+            let p0 = i32::from(x[0]) * i32::from(y[0]);
+            let p1 = i32::from(x[1]) * i32::from(y[1]);
+            let p2 = i32::from(x[2]) * i32::from(y[2]);
+            let p3 = i32::from(x[3]) * i32::from(y[3]);
+            low = low.wrapping_add(p0).wrapping_add(p1);
+            low = low.wrapping_add(p2).wrapping_add(p3);
+            high += (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
+        }
+        for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
+            let p = i32::from(x) * i32::from(y);
+            low = low.wrapping_add(p);
+            high += p >> 16;
+        }
+        let floor = i64::from(high) << 16;
+        total += floor + i64::from((low as u32).wrapping_sub(floor as u32));
+    }
+    total
 }
 
 /// `Σ a[i]²`, exact in `i64`. The square is formed in `i32` (at most `2^30`,
@@ -208,6 +250,34 @@ mod tests {
             s.copy_from_slice(&16384i16.to_le_bytes());
         }
         assert!((rms_dbfs_i16(&half) + 6.0206).abs() < 0.001);
+    }
+
+    /// The host takes the wide arm, so the 32-bit one is called by name.
+    #[test]
+    fn the_narrow_dot_is_the_wide_one() {
+        extern crate std;
+        let agree = |a: &[i16], b: &[i16]| assert_eq!(dot_narrow(a, b), dot_wide(a, b));
+        // every pairing of extremes, on both sides of a run
+        let ends = [i16::MIN, -1, 0, 1, i16::MAX];
+        let run = DOT_RUN;
+        for n in [0, 1, 3, 4, 5, 200, run - 1, run, run + 1, 3 * run + 7] {
+            for &x in &ends {
+                for &y in &ends {
+                    agree(&std::vec![x; n], &std::vec![y; n]);
+                }
+            }
+        }
+        let mut s = 0x0D07_1234_5678u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (s >> 40) as i16
+        };
+        for round in 0..600usize {
+            let n = round * 7 % 1024 + if round % 100 == 0 { 2 * run } else { 0 };
+            let a: std::vec::Vec<i16> = (0..n).map(|_| next() >> (round % 12)).collect();
+            let b: std::vec::Vec<i16> = (0..n).map(|_| next()).collect();
+            agree(&a, &b);
+        }
     }
 
     #[test]
