@@ -295,14 +295,13 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
         // FOUR macropixels. Eight measured +8.3% against a 0.0% null arm.
         let (st, dvt) = each_run(src, dv, |s: &[u8; 16], d: &mut [u16; 8]| {
-            for k in 0..4 {
-                let (i, o) = (k * 4, k * 2);
-                let c = Chroma::new(s[i + 1], s[i + 3]);
-                let [r0, g0, b0] = c.rgb(s[i]);
-                let [r1, g1, b1] = c.rgb(s[i + 2]);
-                d[o] = pack_rgb565(r0, g0, b0);
-                d[o + 1] = pack_rgb565(r1, g1, b1);
-            }
+            unroll!(K in 0 1 2 3 => {
+                let c = Chroma::new(s[K * 4 + 1], s[K * 4 + 3]);
+                let [r0, g0, b0] = c.rgb(s[K * 4]);
+                let [r1, g1, b1] = c.rgb(s[K * 4 + 2]);
+                d[K * 2] = pack_rgb565(r0, g0, b0);
+                d[K * 2 + 1] = pack_rgb565(r1, g1, b1);
+            });
         });
         for (s, d) in st.chunks_exact(4).zip(dvt.chunks_exact_mut(2)) {
             let c = Chroma::new(s[1], s[3]);
