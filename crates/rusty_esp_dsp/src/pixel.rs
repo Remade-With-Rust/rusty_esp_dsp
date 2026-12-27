@@ -60,16 +60,40 @@ const fn b5to8(p: u16) -> u32 {
     (v << 3) | (v >> 2)
 }
 
+/// What a YUYV macropixel's one chroma pair adds to each of its two lumas
+/// (`g` is taken away).
+#[derive(Clone, Copy)]
+struct Chroma {
+    r: i32,
+    g: i32,
+    b: i32,
+}
+
+impl Chroma {
+    /// The BT.601 products, which depend on `u` and `v` alone.
+    #[inline(always)]
+    fn new(u: u8, v: u8) -> Chroma {
+        let cb = i32::from(u) - 128;
+        let cr = i32::from(v) - 128;
+        Chroma {
+            r: (359 * cr) >> 8,
+            g: (88 * cb + 183 * cr) >> 8,
+            b: (454 * cb) >> 8,
+        }
+    }
+
+    /// The pixel of luma `y`.
+    #[inline(always)]
+    fn rgb(self, y: u8) -> [u8; 3] {
+        let y = i32::from(y);
+        [clamp(y + self.r), clamp(y - self.g), clamp(y + self.b)]
+    }
+}
+
 /// BT.601 full-range YCbCr → RGB888, fixed-point.
 #[must_use]
 pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let y = i32::from(y);
-    let cb = i32::from(u) - 128;
-    let cr = i32::from(v) - 128;
-    let r = y + ((359 * cr) >> 8);
-    let g = y - ((88 * cb + 183 * cr) >> 8);
-    let b = y + ((454 * cb) >> 8);
-    [clamp(r), clamp(g), clamp(b)]
+    Chroma::new(u, v).rgb(y)
 }
 
 fn clamp(v: i32) -> u8 {
@@ -188,14 +212,17 @@ pub fn yuyv_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     let (sb, st) = src.split_at(body * 2);
     let (db, dt) = dst[..pixels * 3].split_at_mut(body * 3);
     for (s, d) in sb.chunks_exact(8).zip(db.chunks_exact_mut(12)) {
-        d[0..3].copy_from_slice(&yuv_to_rgb(s[0], s[1], s[3]));
-        d[3..6].copy_from_slice(&yuv_to_rgb(s[2], s[1], s[3]));
-        d[6..9].copy_from_slice(&yuv_to_rgb(s[4], s[5], s[7]));
-        d[9..12].copy_from_slice(&yuv_to_rgb(s[6], s[5], s[7]));
+        let c = Chroma::new(s[1], s[3]);
+        d[0..3].copy_from_slice(&c.rgb(s[0]));
+        d[3..6].copy_from_slice(&c.rgb(s[2]));
+        let c = Chroma::new(s[5], s[7]);
+        d[6..9].copy_from_slice(&c.rgb(s[4]));
+        d[9..12].copy_from_slice(&c.rgb(s[6]));
     }
     for (s, d) in st.chunks_exact(4).zip(dt.chunks_exact_mut(6)) {
-        d[..3].copy_from_slice(&yuv_to_rgb(s[0], s[1], s[3]));
-        d[3..].copy_from_slice(&yuv_to_rgb(s[2], s[1], s[3]));
+        let c = Chroma::new(s[1], s[3]);
+        d[..3].copy_from_slice(&c.rgb(s[0]));
+        d[3..].copy_from_slice(&c.rgb(s[2]));
     }
     Ok(pixels)
 }
@@ -216,15 +243,17 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         for (s, d) in sb.chunks_exact(16).zip(dvb.chunks_exact_mut(8)) {
             for k in 0..4 {
                 let (i, o) = (k * 4, k * 2);
-                let [r0, g0, b0] = yuv_to_rgb(s[i], s[i + 1], s[i + 3]);
-                let [r1, g1, b1] = yuv_to_rgb(s[i + 2], s[i + 1], s[i + 3]);
+                let c = Chroma::new(s[i + 1], s[i + 3]);
+                let [r0, g0, b0] = c.rgb(s[i]);
+                let [r1, g1, b1] = c.rgb(s[i + 2]);
                 d[o] = pack_rgb565(r0, g0, b0);
                 d[o + 1] = pack_rgb565(r1, g1, b1);
             }
         }
         for (s, d) in st.chunks_exact(4).zip(dvt.chunks_exact_mut(2)) {
-            let [r0, g0, b0] = yuv_to_rgb(s[0], s[1], s[3]);
-            let [r1, g1, b1] = yuv_to_rgb(s[2], s[1], s[3]);
+            let c = Chroma::new(s[1], s[3]);
+            let [r0, g0, b0] = c.rgb(s[0]);
+            let [r1, g1, b1] = c.rgb(s[2]);
             d[0] = pack_rgb565(r0, g0, b0);
             d[1] = pack_rgb565(r1, g1, b1);
         }
@@ -238,15 +267,17 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     let (db, dt) = dst[..pixels * 2].split_at_mut(body * 2);
     for (s, d) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
         for (i, o) in [(0usize, 0usize), (4, 4), (8, 8), (12, 12)] {
-            let [r0, g0, b0] = yuv_to_rgb(s[i], s[i + 1], s[i + 3]);
-            let [r1, g1, b1] = yuv_to_rgb(s[i + 2], s[i + 1], s[i + 3]);
+            let c = Chroma::new(s[i + 1], s[i + 3]);
+            let [r0, g0, b0] = c.rgb(s[i]);
+            let [r1, g1, b1] = c.rgb(s[i + 2]);
             d[o..o + 2].copy_from_slice(&pack_rgb565(r0, g0, b0).to_le_bytes());
             d[o + 2..o + 4].copy_from_slice(&pack_rgb565(r1, g1, b1).to_le_bytes());
         }
     }
     for (s, d) in st.chunks_exact(4).zip(dt.chunks_exact_mut(4)) {
-        let [r0, g0, b0] = yuv_to_rgb(s[0], s[1], s[3]);
-        let [r1, g1, b1] = yuv_to_rgb(s[2], s[1], s[3]);
+        let c = Chroma::new(s[1], s[3]);
+        let [r0, g0, b0] = c.rgb(s[0]);
+        let [r1, g1, b1] = c.rgb(s[2]);
         d[..2].copy_from_slice(&pack_rgb565(r0, g0, b0).to_le_bytes());
         d[2..].copy_from_slice(&pack_rgb565(r1, g1, b1).to_le_bytes());
     }
