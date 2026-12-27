@@ -1749,8 +1749,10 @@ fn downscale2x_gray8_unaligned_row(r0: &[u8], r1: &[u8], drow: &mut [u8]) -> usi
 pub fn gain_i16(src: &[i16], q15: i32, dst: &mut [i16]) {
     let n = src.len().min(dst.len());
     if q15.unsigned_abs() > 32767 {
+        // In `i64`: from a gain of 65 536 up the product leaves `i32`, and a
+        // sample that should clamp would wrap to the other sign instead.
         for k in 0..n {
-            let y = (i32::from(src[k]) * q15 + (1 << 14)) >> 15;
+            let y = (i64::from(src[k]) * i64::from(q15) + (1 << 14)) >> 15;
             dst[k] = y.clamp(-32768, 32767) as i16;
         }
         return;

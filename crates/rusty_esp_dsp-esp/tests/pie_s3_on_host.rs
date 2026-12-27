@@ -657,3 +657,39 @@ fn mono_to_stereo_doubles_every_sample() {
         }
     }
 }
+
+#[test]
+fn gain_is_exact_and_clamps_at_every_q15() {
+    let gains = [
+        0,
+        1,
+        16_384,
+        32_767,
+        32_768,
+        65_535,
+        65_536,
+        130_000,
+        1_036_000,
+        i32::MAX,
+        -1,
+        -32_767,
+        -32_768,
+        -200_000,
+        i32::MIN,
+    ];
+    for g in gains {
+        for n in (0..50usize).chain([200]) {
+            for o in OFFSETS {
+                stage(n as u64, (n * 2, o), (0, 0), (n * 2, 0), |a, _, d| {
+                    let a = i16s(a);
+                    let d = rusty_esp_core::pcm::as_i16_mut(d).unwrap();
+                    pie_s3::gain_i16(a, g, d);
+                    let y = |x: &i16| (i64::from(*x) * i64::from(g) + (1 << 14)) >> 15;
+                    let want: Vec<i16> =
+                        a.iter().map(|x| y(x).clamp(-32768, 32767) as i16).collect();
+                    assert_eq!(d, want, "gain {g}, {n} samples at +{o}");
+                });
+            }
+        }
+    }
+}
