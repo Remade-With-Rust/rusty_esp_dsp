@@ -82,26 +82,31 @@ fn dot_narrow(a: &[i16], b: &[i16]) -> i64 {
     total
 }
 
-/// `Σ a[i]²`, exact in `i64`. The square is formed in `i32` (at most `2^30`,
-/// see [`dot_i16`]) and widened for the accumulate.
+/// `Σ a[i]²`, exact in `i64`.
+///
+/// A square is at most `2^30`, so TWO of them add in `u32` with room to
+/// spare, and only the pair is widened. The accumulator is `u64` because a
+/// sum of squares has no sign: widening an unsigned word is a carry, not a
+/// sign word and a carry.
 #[must_use]
 pub fn sum_sq_i16(a: &[i16]) -> i64 {
-    let (mut a0, mut a1, mut a2, mut a3) = (0i64, 0i64, 0i64, 0i64);
+    let mut acc = 0u64;
     let mut c = a.chunks_exact(4);
     for x in c.by_ref() {
-        let (v0, v1) = (i32::from(x[0]), i32::from(x[1]));
-        let (v2, v3) = (i32::from(x[2]), i32::from(x[3]));
-        a0 += i64::from(v0 * v0);
-        a1 += i64::from(v1 * v1);
-        a2 += i64::from(v2 * v2);
-        a3 += i64::from(v3 * v3);
+        acc += u64::from(sq(x[0]) + sq(x[1]));
+        acc += u64::from(sq(x[2]) + sq(x[3]));
     }
-    let mut tail = 0i64;
     for &x in c.remainder() {
-        let v = i32::from(x);
-        tail += i64::from(v * v);
+        acc += u64::from(sq(x));
     }
-    (a0 + a1) + (a2 + a3) + tail
+    acc as i64
+}
+
+/// `x²`, at most `2^30`.
+#[inline]
+fn sq(x: i16) -> u32 {
+    let v = i32::from(x);
+    (v * v) as u32
 }
 
 /// Sum of squares and sample count over little-endian `i16` bytes; a
@@ -112,38 +117,27 @@ pub fn sum_sq_i16_le(samples: &[u8]) -> (i64, usize) {
     // a second load, a shift and an or. The byte arm below is the oracle and
     // takes a misaligned or odd-length buffer.
     if let Some(v) = rusty_esp_core::pcm::as_i16(samples) {
-        // The aligned arm IS `sum_sq_i16` -- same four accumulators, same
-        // u32 square, same tail. It was written out here first, which made it
+        // The aligned arm IS `sum_sq_i16` -- same pairs, same
+        // u32 squares, same tail. It was written out here first, which made it
         // a hand-rolled twin of a kernel three lines up; calling it instead
         // means one loop to optimise and one to gate, and it gives
         // `sum_sq_i16` the production caller it did not have.
         return (sum_sq_i16(v), v.len());
     }
 
-    // Four samples (eight bytes) per trip into four independent
-    // accumulators: the square is exact in i32 (at most 2^30) and the
-    // accumulator chain is broken, for the same reasons as `sum_sq_i16`.
-    let (mut a0, mut a1, mut a2, mut a3) = (0i64, 0i64, 0i64, 0i64);
-    let mut n: usize = 0;
+    // Four samples (eight bytes) per trip, their squares paired in `u32` as
+    // in `sum_sq_i16`.
+    let v = |s: &[u8]| sq(i16::from_le_bytes([s[0], s[1]]));
+    let mut acc = 0u64;
     let mut c = samples.chunks_exact(8);
     for s in c.by_ref() {
-        let v0 = i32::from(i16::from_le_bytes([s[0], s[1]]));
-        let v1 = i32::from(i16::from_le_bytes([s[2], s[3]]));
-        let v2 = i32::from(i16::from_le_bytes([s[4], s[5]]));
-        let v3 = i32::from(i16::from_le_bytes([s[6], s[7]]));
-        a0 += i64::from(v0 * v0);
-        a1 += i64::from(v1 * v1);
-        a2 += i64::from(v2 * v2);
-        a3 += i64::from(v3 * v3);
-        n += 4;
+        acc += u64::from(v(&s[0..2]) + v(&s[2..4]));
+        acc += u64::from(v(&s[4..6]) + v(&s[6..8]));
     }
-    let mut tail = 0i64;
     for s in c.remainder().chunks_exact(2) {
-        let v = i32::from(i16::from_le_bytes([s[0], s[1]]));
-        tail += i64::from(v * v);
-        n += 1;
+        acc += u64::from(v(s));
     }
-    ((a0 + a1) + (a2 + a3) + tail, n)
+    (acc as i64, samples.len() / 2)
 }
 
 /// The largest magnitude in the block (`32 768` for `i16::MIN`).
