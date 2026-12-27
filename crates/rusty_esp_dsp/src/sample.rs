@@ -154,18 +154,40 @@ pub fn sum_sq_i16_le(samples: &[u8]) -> (i64, usize) {
 }
 
 /// The largest magnitude in the block (`32 768` for `i16::MIN`).
-///
-/// The magnitude of the block is the magnitude of its highest or of its
-/// lowest sample, so the two extremes are carried and the absolute value is
-/// taken once, at the end, instead of per sample.
 #[must_use]
 pub fn peak_abs_i16(a: &[i16]) -> u16 {
+    if cfg!(target_pointer_width = "64") {
+        peak_extremes(a)
+    } else {
+        peak_range(a)
+    }
+}
+
+/// [`peak_abs_i16`] for a core with vector minimum and maximum: the
+/// magnitude of the block is the magnitude of its highest or of its lowest
+/// sample, so both are carried and the absolute value is taken once.
+fn peak_extremes(a: &[i16]) -> u16 {
     let (mut hi, mut lo) = (0i16, 0i16);
     for &x in a {
         hi = hi.max(x);
         lo = lo.min(x);
     }
     hi.unsigned_abs().max(lo.unsigned_abs())
+}
+
+/// [`peak_abs_i16`] for a 32-bit core, where a minimum and a maximum are a
+/// compare and a branch each. One unsigned compare asks whether `x` is
+/// outside `-peak ..= peak`; almost no sample is.
+fn peak_range(a: &[i16]) -> u16 {
+    let (mut peak, mut span) = (0u32, 0u32);
+    for &x in a {
+        let v = i32::from(x);
+        if (v as u32).wrapping_add(peak) > span {
+            peak = v.unsigned_abs();
+            span = 2 * peak;
+        }
+    }
+    peak as u16
 }
 
 /// Level in dBFS from a mean square of `i16` samples, the float tail of
@@ -275,6 +297,40 @@ mod tests {
             let a: std::vec::Vec<i16> = (0..n).map(|_| next() >> (round % 12)).collect();
             let b: std::vec::Vec<i16> = (0..n).map(|_| next()).collect();
             agree(&a, &b);
+        }
+    }
+
+    /// The host takes the extremes, so the 32-bit arm is called by name.
+    #[test]
+    fn the_range_test_finds_the_same_peak() {
+        extern crate std;
+        let agree = |a: &[i16]| assert_eq!(peak_range(a), peak_extremes(a), "{}", a.len());
+        // every value alone, and every value against a peak one off its own
+        for x in i16::MIN..=i16::MAX {
+            agree(&[x]);
+            for y in [x.saturating_neg(), x.saturating_add(1), !x, i16::MIN] {
+                agree(&[x, y]);
+                agree(&[y, x]);
+            }
+        }
+        let mut s = 0x0D07_ABCD_1234u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (s >> 40) as i16
+        };
+        for round in 0..2_000usize {
+            let mut a: std::vec::Vec<i16> =
+                (0..round % 67).map(|_| next() >> (round % 13)).collect();
+            agree(&a);
+            // the peak at every position, both signs and i16::MIN
+            for i in 0..a.len() {
+                let was = a[i];
+                for loud in [i16::MIN, i16::MAX, -20_000] {
+                    a[i] = loud;
+                    agree(&a);
+                }
+                a[i] = was;
+            }
         }
     }
 
