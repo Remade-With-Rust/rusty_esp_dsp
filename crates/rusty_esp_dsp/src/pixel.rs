@@ -335,18 +335,16 @@ pub fn yuyv_to_gray8(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
     let pixels = src.len() / 2;
     expect_len(dst, pixels)?;
-    // Four pixels (eight source bytes) per trip. One pixel per trip is a
+    // Sixteen pixels (32 source bytes) per trip. One pixel per trip is a
     // single dependent load-store pair wrapped in loop overhead, which an
-    // in-order core cannot overlap; four give the loads room to pipeline.
+    // in-order core cannot overlap; sixteen give the loads room to pipeline.
     // Same bytes selected, so the output is identical.
-    let body = pixels / 16 * 16;
-    let (sb, st) = src.split_at(body * 2);
-    let (db, dt) = dst[..pixels].split_at_mut(body);
-    for (s, d) in sb.chunks_exact(32).zip(db.chunks_exact_mut(16)) {
+    let dst = &mut dst[..pixels];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 32], d: &mut [u8; 16]| {
         for k in 0..16 {
             d[k] = s[k * 2];
         }
-    }
+    });
     for (s, d) in st.chunks_exact(2).zip(dt.iter_mut()) {
         *d = s[0];
     }
