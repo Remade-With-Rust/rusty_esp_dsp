@@ -177,14 +177,14 @@ pub fn rgb565_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         // EIGHT. Sixteen measured +39.6% against a 0.0% null arm on an
         // ESP32-S3 (2026-09-19): the three-byte destination store is what
         // limits this body, and widening only adds live values.
-        let body = pixels / 8 * 8;
-        let (svb, svt) = sv.split_at(body);
-        let (dvb, dvt) = dv.split_at_mut(body * 3);
-        for (s, d) in svb.chunks_exact(8).zip(dvb.chunks_exact_mut(24)) {
+        //
+        // Three byte stores, not a three-byte copy: at `opt-level = "z"` a
+        // `copy_from_slice` of three bytes is a call to `memcpy`, per pixel.
+        let (svt, dvt) = each_run(sv, dv, |s: &[u16; 8], d: &mut [u8; 24]| {
             unroll!(K in 0 1 2 3 4 5 6 7 => {
-                d[K * 3..K * 3 + 3].copy_from_slice(&unpack_rgb565(s[K]));
+                [d[K * 3], d[K * 3 + 1], d[K * 3 + 2]] = unpack_rgb565(s[K]);
             });
-        }
+        });
         for (s, d) in svt.iter().zip(dvt.chunks_exact_mut(3)) {
             d.copy_from_slice(&unpack_rgb565(*s));
         }
