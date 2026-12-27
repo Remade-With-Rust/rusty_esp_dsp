@@ -96,8 +96,16 @@ pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
     Chroma::new(u, v).rgb(y)
 }
 
+/// `v.clamp(0, 255)`, asking first whether there is anything to clamp: as
+/// `u32` a negative is large, so one compare covers both ends.
+#[inline(always)]
 fn clamp(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
+    if v as u32 > 255 {
+        // all ones above the range, zero below it
+        (!(v >> 31)) as u8
+    } else {
+        v as u8
+    }
 }
 
 /// RGB565 (LE) → RGB888. `src` holds `pixels × 2` bytes, `dst` `pixels × 3`.
@@ -471,6 +479,13 @@ mod tests {
             assert!((i32::from(r) - i32::from(r2)).abs() <= 7);
             assert!((i32::from(g) - i32::from(g2)).abs() <= 3);
             assert!((i32::from(b) - i32::from(b2)).abs() <= 7);
+        }
+    }
+
+    #[test]
+    fn clamp_is_clamp() {
+        for v in (-70_000..70_000).chain([i32::MIN, i32::MAX]) {
+            assert_eq!(i32::from(clamp(v)), v.clamp(0, 255), "{v}");
         }
     }
 
