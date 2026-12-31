@@ -374,6 +374,8 @@ fn main() -> ! {
     report_memory("boot");
     #[cfg(target_arch = "xtensa")]
     pie::run();
+    #[cfg(target_arch = "xtensa")]
+    pie_edges();
 
     let mut yuyv = vec![0u8; PX * 2];
     let mut rgb888 = vec![0u8; PX * 3];
@@ -3267,4 +3269,55 @@ fn cvt_unaligned_suite(
         rusty_esp_dsp_esp::pie_s3::convert_i32_to_i24in32(i32u, o);
         Work { samples: cmu, ..Work::ZERO }
     });
+}
+
+/// The sample kernels at every short length and every offset from a 16-byte
+/// boundary, against the scalar ones. The host tests run a model of the vector
+/// unit; this is the unit. Guard samples show a store outside `dst`.
+#[cfg(target_arch = "xtensa")]
+#[inline(never)]
+fn pie_edges() {
+    use rusty_esp_dsp::sample;
+    use rusty_esp_dsp_esp::pie_s3;
+    const GUARD: i16 = 0x5A5A;
+    #[repr(align(16))]
+    struct A<const N: usize>([i16; N]);
+    let mut src = A([0i16; 96]);
+    let mut dst = A([GUARD; 208]);
+    let (mut cases, mut peak, mut sq, mut dot, mut wide, mut gain) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut x = 20_261_230u32;
+    for n in 0..=72usize {
+        for off in 0..8usize {
+            for v in &mut src.0 {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (x >> 16) as i16;
+            }
+            // A louder sample just outside the slice must not be seen.
+            src.0[off + n] = i16::MIN;
+            let a = &src.0[off..off + n];
+            cases += 1;
+            peak += u32::from(pie_s3::peak_abs_i16(a) != sample::peak_abs_i16(a));
+            sq += u32::from(pie_s3::sum_sq_i16(a) != sample::sum_sq_i16(a));
+            dot += u32::from(pie_s3::dot_i16(a, &src.0[..n]) != sample::dot_i16(a, &src.0[..n]));
+
+            dst.0.fill(GUARD);
+            pie_s3::mono_to_stereo_i16(a, &mut dst.0[8..8 + 2 * n]);
+            let good = (0..n).all(|k| dst.0[8 + 2 * k] == a[k] && dst.0[9 + 2 * k] == a[k]);
+            let kept = dst.0[..8].iter().chain(&dst.0[8 + 2 * n..]).all(|&g| g == GUARD);
+            wide += u32::from(!(good && kept));
+
+            for q15 in [16_384, 32_767, 65_535, 65_536, 130_000, -32_768, i32::MAX] {
+                dst.0.fill(GUARD);
+                pie_s3::gain_i16(a, q15, &mut dst.0[8..8 + n]);
+                let want = |s: i16| ((i64::from(s) * i64::from(q15) + (1 << 14)) >> 15).clamp(-32768, 32767) as i16;
+                let good = (0..n).all(|k| dst.0[8 + k] == want(a[k]));
+                let kept = dst.0[..8].iter().chain(&dst.0[8 + n..]).all(|&g| g == GUARD);
+                gain += u32::from(!(good && kept));
+            }
+        }
+    }
+    println!(
+        "PIEEDGE cases={cases} wrong: peak_abs={peak} sum_sq={sq} dot={dot} mono_to_stereo={wide} gain={gain} identical={}",
+        peak + sq + dot + wide + gain == 0
+    );
 }

@@ -67,6 +67,36 @@ pub(crate) fn expect_len<T>(buf: &[T], needed: usize) -> Result<()> {
     }
 }
 
+/// `Ok` when `buf` reaches the last of `rows` rows of `row` elements spaced
+/// `stride` apart.
+///
+/// An extent past `usize` is `InvalidGeometry`, as in `rusty_esp_core`'s
+/// `Plane::new`. On a 32-bit chip that is a check with a point: the wrapped
+/// product is a SMALL number, so without it a huge stride passes the length
+/// test, and the vector twins in `rusty_esp_dsp-esp` read through raw
+/// pointers on the strength of that test.
+#[doc(hidden)]
+#[inline]
+pub fn expect_rows<T>(buf: &[T], rows: usize, stride: usize, row: usize) -> Result<()> {
+    let needed = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row))
+        .ok_or(Error::InvalidGeometry)?;
+    expect_len(buf, needed)
+}
+
+/// `Ok` when `buf` holds `width * height` pixels of `bytes` bytes; past
+/// `usize`, `InvalidGeometry` (see [`expect_rows`]).
+#[doc(hidden)]
+#[inline]
+pub fn expect_image(buf: &[u8], width: usize, height: usize, bytes: usize) -> Result<()> {
+    let needed = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(bytes))
+        .ok_or(Error::InvalidGeometry)?;
+    expect_len(buf, needed)
+}
+
 /// The names a sketch or firmware wants in scope.
 pub mod prelude {
     pub use crate::block::{hadamard_4x4, residual_4x4, sad_8x8, sad_16x16, satd_4x4};

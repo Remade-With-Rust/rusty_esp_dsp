@@ -20,12 +20,12 @@ name = "xiao-s3-probe"
 harness = false
 
 [dependencies]
-esp-hal = { version = "=1.2.0", features = ["esp32s3"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3"] }
 # One arm each, and never both: see [features]. `optional` matters --
 # esp-alloc claims `#[global_allocator]` under its own default feature, so
 # it cannot merely be present while the other arm is selected.
 esp-alloc = { version = "=0.11.0", features = ["esp32s3"], optional = true }
-rusty_esp_alloc = { git = "https://github.com/Remade-With-Rust/rusty_esp_core", default-features = false, optional = true }
+rusty_esp_alloc = { version = "0.1.6", default-features = false, optional = true }
 esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
 esp-println = { version = "=0.18.0", features = ["esp32s3"] }
 esp-backtrace = { version = "=0.20.0", features = ["esp32s3", "panic-handler", "println"] }

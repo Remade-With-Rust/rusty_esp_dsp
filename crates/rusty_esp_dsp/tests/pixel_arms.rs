@@ -7,7 +7,7 @@
 //! path runs.
 
 use rusty_esp_dsp::pixel::{
-    downscale2x_rgb565, rgb565_to_rgb888, rgb888_to_rgb565, yuyv_to_rgb565,
+    downscale2x_gray8, downscale2x_rgb565, rgb565_to_rgb888, rgb888_to_rgb565, yuyv_to_rgb565,
 };
 use rusty_esp_dsp::sample::sum_sq_i16_le;
 
@@ -86,6 +86,47 @@ fn downscale_agrees_on_both_arms() {
             off_dst[1..1 + outlen],
             "downscale2x_rgb565: the arms disagree at {w}x{h}"
         );
+    }
+}
+
+#[test]
+fn gray_downscale_is_the_box_mean_on_both_arms() {
+    // widths that are words, widths that are not, and odd last rows
+    for (w, h) in [
+        (4u32, 2u32),
+        (8, 3),
+        (12, 7),
+        (2, 2),
+        (6, 4),
+        (13, 9),
+        (96, 96),
+    ] {
+        for salt in 0..4usize {
+            // salt 3: every pixel at full scale, the largest sum a box has
+            let mut src = bytes(w as usize * h as usize, salt);
+            if salt == 3 {
+                src.fill(255);
+            }
+            let (ow, oh) = (w as usize / 2, h as usize / 2);
+            let at = |x: usize, y: usize| u32::from(src[y * w as usize + x]);
+            let want: Vec<u8> = (0..ow * oh)
+                .map(|i| (i % ow * 2, i / ow * 2))
+                .map(|(x, y)| at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1))
+                .map(|s| ((s + 2) / 4) as u8)
+                .collect();
+
+            // one byte more than the image holds: it must stay untouched
+            let mut fast = vec![0xA5u8; ow * oh + 1];
+            downscale2x_gray8(&src, w, h, &mut fast).unwrap();
+            assert_eq!(fast[..ow * oh], want, "aligned {w}x{h}");
+            assert_eq!(fast[ow * oh], 0xA5);
+
+            let mut off = vec![0u8; src.len() + 1];
+            off[1..].copy_from_slice(&src);
+            let mut slow = vec![0u8; ow * oh + 1];
+            downscale2x_gray8(&off[1..], w, h, &mut slow[1..]).unwrap();
+            assert_eq!(slow[1..], want, "slid {w}x{h}");
+        }
     }
 }
 

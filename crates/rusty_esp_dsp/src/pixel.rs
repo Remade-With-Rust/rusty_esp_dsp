@@ -14,9 +14,22 @@
 
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::frame::{Geometry, PixelFormat};
-use rusty_esp_core::pcm::{as_u16, as_u16_mut};
+use rusty_esp_core::pcm::{as_i32, as_u16, as_u16_mut};
 
-use crate::expect_len;
+use crate::{expect_image, expect_len};
+
+/// `$body` once per listed constant. A counted loop over an index is left as
+/// a loop at `opt-level = "s"` and `"z"`, which is what most firmwares ship:
+/// the counter and the scaled index then run per pixel, and over a slice the
+/// index is checked per pixel too. Written out, every index is a constant.
+macro_rules! unroll {
+    ($k:ident in $($n:literal)* => $body:block) => {
+        $({
+            const $k: usize = $n;
+            $body
+        })*
+    };
+}
 
 /// Pack an RGB888 pixel as little-endian RGB565.
 #[must_use]
@@ -38,42 +51,115 @@ pub const fn unpack_rgb565(p: u16) -> [u8; 3] {
     ]
 }
 
-/// One RGB565 channel widened to 8 bits, top bits replicated into the low
-/// bits — exactly the per-channel arithmetic of [`unpack_rgb565`], but taken
-/// straight from the packed pixel and already widened, so a caller that wants
-/// one channel of several pixels never materialises the `[u8; 3]`s.
+/// The three channels of an RGB565 pixel spread through one word with room
+/// above each: blue at bit 0, red at bit 11, green at bit 21.
+const SPREAD: u32 = 0x07E0_F81F;
+
+/// The rounded per-channel mean of four RGB565 pixels, each channel widened
+/// to 8 bits (top bits replicated, as [`unpack_rgb565`]) before the mean and
+/// packed again after it, all three channels in one word.
+///
+/// Widening `v` from 5 bits is `8v + (v >> 2)` and from 6 bits
+/// `4v + (v >> 4)`. Summed over four pixels, `Σ(v >> 2)` is `Σv` less the
+/// sum of the low two bits, over four, with nothing left over; that is what
+/// `high` holds. The widened sum plus the rounding 2 is at most 1 022, ten
+/// bits, and the fields sit eleven apart, so no channel reaches the next.
+/// Dividing by 4 and packing keeps bits 5..=9 of red and blue, 4..=9 of
+/// green.
 #[inline]
-const fn r5to8(p: u16) -> u32 {
-    let v = ((p >> 11) & 0x1F) as u32;
-    (v << 3) | (v >> 2)
+const fn mean4_rgb565(q: [u16; 4]) -> u16 {
+    /// Bits of a channel the widening does NOT replicate: two of blue and
+    /// red, four of green.
+    const LOW: u32 = 3 | 3 << 11 | 15 << 21;
+    /// Red and blue, whose sums carry 8v at their own position; green's 4v
+    /// lands one bit up from there.
+    const RED_BLUE: u32 = 0x001F_FFFF;
+    const ROUND: u32 = 2 | 2 << 11 | 2 << 22;
+
+    const fn spread(p: u16) -> u32 {
+        (p as u32 | (p as u32) << 16) & SPREAD
+    }
+    let (a, b, c, d) = (spread(q[0]), spread(q[1]), spread(q[2]), spread(q[3]));
+    let sum = a + b + c + d;
+    let high = sum - ((a & LOW) + (b & LOW) + (c & LOW) + (d & LOW));
+    let t = (sum << 3) + ((high & RED_BLUE) >> 2) + ((high & !RED_BLUE) >> 3) + ROUND;
+    ((t >> 5 & 0xF81F) | (t >> 21 & 0x07E0)) as u16
 }
 
-#[inline]
-const fn g6to8(p: u16) -> u32 {
-    let v = ((p >> 5) & 0x3F) as u32;
-    (v << 2) | (v >> 4)
+/// What a YUYV macropixel's one chroma pair adds to each of its two lumas
+/// (`g` is taken away).
+#[derive(Clone, Copy)]
+struct Chroma {
+    r: i32,
+    g: i32,
+    b: i32,
 }
 
-#[inline]
-const fn b5to8(p: u16) -> u32 {
-    let v = (p & 0x1F) as u32;
-    (v << 3) | (v >> 2)
+impl Chroma {
+    /// The BT.601 products, which depend on `u` and `v` alone.
+    #[inline(always)]
+    fn new(u: u8, v: u8) -> Chroma {
+        let cb = i32::from(u) - 128;
+        let cr = i32::from(v) - 128;
+        Chroma {
+            r: (359 * cr) >> 8,
+            g: (88 * cb + 183 * cr) >> 8,
+            b: (454 * cb) >> 8,
+        }
+    }
+
+    /// The pixel of luma `y`.
+    #[inline(always)]
+    fn rgb(self, y: u8) -> [u8; 3] {
+        let y = i32::from(y);
+        [clamp(y + self.r), clamp(y - self.g), clamp(y + self.b)]
+    }
 }
 
 /// BT.601 full-range YCbCr → RGB888, fixed-point.
 #[must_use]
 pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let y = i32::from(y);
-    let cb = i32::from(u) - 128;
-    let cr = i32::from(v) - 128;
-    let r = y + ((359 * cr) >> 8);
-    let g = y - ((88 * cb + 183 * cr) >> 8);
-    let b = y + ((454 * cb) >> 8);
-    [clamp(r), clamp(g), clamp(b)]
+    Chroma::new(u, v).rgb(y)
 }
 
+/// `v.clamp(0, 255)`, asking first whether there is anything to clamp: as
+/// `u32` a negative is large, so one compare covers both ends.
+#[inline(always)]
 fn clamp(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
+    if v as u32 > 255 {
+        // all ones above the range, zero below it
+        (!(v >> 31)) as u8
+    } else {
+        v as u8
+    }
+}
+
+/// Hand `f` one run of `N` source items and `M` destination items at a time,
+/// for as long as both slices hold one; returns what is left of each.
+///
+/// The runs are ARRAYS, and that is the point. `chunks_exact(N)` yields
+/// slices, and at `opt-level = "s"` and `"z"`, which is what most firmwares
+/// ship, the zip that pairs two of them is a call: the chunk lengths go
+/// through memory, come back as unknowns, and every index into a chunk is
+/// checked again. An array's length is in its type.
+#[inline(always)]
+fn each_run<'s, 'd, S, D, const N: usize, const M: usize>(
+    mut src: &'s [S],
+    mut dst: &'d mut [D],
+    mut f: impl FnMut(&[S; N], &mut [D; M]),
+) -> (&'s [S], &'d mut [D]) {
+    while let Some((s, rest)) = src.split_first_chunk() {
+        if dst.len() < M {
+            break;
+        }
+        let Some((d, room)) = core::mem::take(&mut dst).split_first_chunk_mut() else {
+            break;
+        };
+        f(s, d);
+        src = rest;
+        dst = room;
+    }
+    (src, dst)
 }
 
 /// RGB565 (LE) → RGB888. `src` holds `pixels × 2` bytes, `dst` `pixels × 3`.
@@ -91,14 +177,14 @@ pub fn rgb565_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         // EIGHT. Sixteen measured +39.6% against a 0.0% null arm on an
         // ESP32-S3 (2026-09-19): the three-byte destination store is what
         // limits this body, and widening only adds live values.
-        let body = pixels / 8 * 8;
-        let (svb, svt) = sv.split_at(body);
-        let (dvb, dvt) = dv.split_at_mut(body * 3);
-        for (s, d) in svb.chunks_exact(8).zip(dvb.chunks_exact_mut(24)) {
-            for k in 0..8 {
-                d[k * 3..k * 3 + 3].copy_from_slice(&unpack_rgb565(s[k]));
-            }
-        }
+        //
+        // Three byte stores, not a three-byte copy: at `opt-level = "z"` a
+        // `copy_from_slice` of three bytes is a call to `memcpy`, per pixel.
+        let (svt, dvt) = each_run(sv, dv, |s: &[u16; 8], d: &mut [u8; 24]| {
+            unroll!(K in 0 1 2 3 4 5 6 7 => {
+                [d[K * 3], d[K * 3 + 1], d[K * 3 + 2]] = unpack_rgb565(s[K]);
+            });
+        });
         for (s, d) in svt.iter().zip(dvt.chunks_exact_mut(3)) {
             d.copy_from_slice(&unpack_rgb565(*s));
         }
@@ -138,14 +224,11 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // the byte path needs two. The source is three bytes a pixel and cannot
     // be viewed, so only the write side moves.
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
-        let body = pixels / 16 * 16;
-        let (sb, st) = src.split_at(body * 3);
-        let (dvb, dvt) = dv.split_at_mut(body);
-        for (s, d) in sb.chunks_exact(48).zip(dvb.chunks_exact_mut(16)) {
-            for k in 0..16 {
-                d[k] = pack_rgb565(s[k * 3], s[k * 3 + 1], s[k * 3 + 2]);
-            }
-        }
+        let (st, dvt) = each_run(src, dv, |s: &[u8; 48], d: &mut [u16; 16]| {
+            unroll!(K in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 => {
+                d[K] = pack_rgb565(s[K * 3], s[K * 3 + 1], s[K * 3 + 2]);
+            });
+        });
         for (s, d) in st.chunks_exact(3).zip(dvt.iter_mut()) {
             *d = pack_rgb565(s[0], s[1], s[2]);
         }
@@ -153,11 +236,9 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
 
     // BYTE ARM: the oracle, and the misaligned fallback.
-    // Four pixels per trip, as in rgb565_to_rgb888. Same pack.
-    let body = pixels / 8 * 8;
-    let (sb, st) = src.split_at(body * 3);
-    let (db, dt) = dst[..pixels * 2].split_at_mut(body * 2);
-    for (s, d) in sb.chunks_exact(24).zip(db.chunks_exact_mut(16)) {
+    // Eight pixels per trip, as in rgb565_to_rgb888. Same pack.
+    let dst = &mut dst[..pixels * 2];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 24], d: &mut [u8; 16]| {
         d[0..2].copy_from_slice(&pack_rgb565(s[0], s[1], s[2]).to_le_bytes());
         d[2..4].copy_from_slice(&pack_rgb565(s[3], s[4], s[5]).to_le_bytes());
         d[4..6].copy_from_slice(&pack_rgb565(s[6], s[7], s[8]).to_le_bytes());
@@ -166,7 +247,7 @@ pub fn rgb888_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
         d[10..12].copy_from_slice(&pack_rgb565(s[15], s[16], s[17]).to_le_bytes());
         d[12..14].copy_from_slice(&pack_rgb565(s[18], s[19], s[20]).to_le_bytes());
         d[14..16].copy_from_slice(&pack_rgb565(s[21], s[22], s[23]).to_le_bytes());
-    }
+    });
     for (s, d) in st.chunks_exact(3).zip(dt.chunks_exact_mut(2)) {
         d.copy_from_slice(&pack_rgb565(s[0], s[1], s[2]).to_le_bytes());
     }
@@ -188,14 +269,17 @@ pub fn yuyv_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     let (sb, st) = src.split_at(body * 2);
     let (db, dt) = dst[..pixels * 3].split_at_mut(body * 3);
     for (s, d) in sb.chunks_exact(8).zip(db.chunks_exact_mut(12)) {
-        d[0..3].copy_from_slice(&yuv_to_rgb(s[0], s[1], s[3]));
-        d[3..6].copy_from_slice(&yuv_to_rgb(s[2], s[1], s[3]));
-        d[6..9].copy_from_slice(&yuv_to_rgb(s[4], s[5], s[7]));
-        d[9..12].copy_from_slice(&yuv_to_rgb(s[6], s[5], s[7]));
+        let c = Chroma::new(s[1], s[3]);
+        d[0..3].copy_from_slice(&c.rgb(s[0]));
+        d[3..6].copy_from_slice(&c.rgb(s[2]));
+        let c = Chroma::new(s[5], s[7]);
+        d[6..9].copy_from_slice(&c.rgb(s[4]));
+        d[9..12].copy_from_slice(&c.rgb(s[6]));
     }
     for (s, d) in st.chunks_exact(4).zip(dt.chunks_exact_mut(6)) {
-        d[..3].copy_from_slice(&yuv_to_rgb(s[0], s[1], s[3]));
-        d[3..].copy_from_slice(&yuv_to_rgb(s[2], s[1], s[3]));
+        let c = Chroma::new(s[1], s[3]);
+        d[..3].copy_from_slice(&c.rgb(s[0]));
+        d[3..].copy_from_slice(&c.rgb(s[2]));
     }
     Ok(pixels)
 }
@@ -210,21 +294,19 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     // FAST ARM: the destination IS u16 -- one halfword store a pixel.
     if let Some(dv) = as_u16_mut(&mut dst[..pixels * 2]) {
         // FOUR macropixels. Eight measured +8.3% against a 0.0% null arm.
-        let body = pixels / 8 * 8;
-        let (sb, st) = src.split_at(body * 2);
-        let (dvb, dvt) = dv.split_at_mut(body);
-        for (s, d) in sb.chunks_exact(16).zip(dvb.chunks_exact_mut(8)) {
-            for k in 0..4 {
-                let (i, o) = (k * 4, k * 2);
-                let [r0, g0, b0] = yuv_to_rgb(s[i], s[i + 1], s[i + 3]);
-                let [r1, g1, b1] = yuv_to_rgb(s[i + 2], s[i + 1], s[i + 3]);
-                d[o] = pack_rgb565(r0, g0, b0);
-                d[o + 1] = pack_rgb565(r1, g1, b1);
-            }
-        }
+        let (st, dvt) = each_run(src, dv, |s: &[u8; 16], d: &mut [u16; 8]| {
+            unroll!(K in 0 1 2 3 => {
+                let c = Chroma::new(s[K * 4 + 1], s[K * 4 + 3]);
+                let [r0, g0, b0] = c.rgb(s[K * 4]);
+                let [r1, g1, b1] = c.rgb(s[K * 4 + 2]);
+                d[K * 2] = pack_rgb565(r0, g0, b0);
+                d[K * 2 + 1] = pack_rgb565(r1, g1, b1);
+            });
+        });
         for (s, d) in st.chunks_exact(4).zip(dvt.chunks_exact_mut(2)) {
-            let [r0, g0, b0] = yuv_to_rgb(s[0], s[1], s[3]);
-            let [r1, g1, b1] = yuv_to_rgb(s[2], s[1], s[3]);
+            let c = Chroma::new(s[1], s[3]);
+            let [r0, g0, b0] = c.rgb(s[0]);
+            let [r1, g1, b1] = c.rgb(s[2]);
             d[0] = pack_rgb565(r0, g0, b0);
             d[1] = pack_rgb565(r1, g1, b1);
         }
@@ -232,21 +314,21 @@ pub fn yuyv_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
 
     // BYTE ARM: the oracle, and the misaligned fallback.
-    // Four pixels (two macropixels) per trip. Same conversions and pack.
-    let body = pixels / 8 * 8;
-    let (sb, st) = src.split_at(body * 2);
-    let (db, dt) = dst[..pixels * 2].split_at_mut(body * 2);
-    for (s, d) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+    // Eight pixels (four macropixels) per trip. Same conversions and pack.
+    let dst = &mut dst[..pixels * 2];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 16], d: &mut [u8; 16]| {
         for (i, o) in [(0usize, 0usize), (4, 4), (8, 8), (12, 12)] {
-            let [r0, g0, b0] = yuv_to_rgb(s[i], s[i + 1], s[i + 3]);
-            let [r1, g1, b1] = yuv_to_rgb(s[i + 2], s[i + 1], s[i + 3]);
+            let c = Chroma::new(s[i + 1], s[i + 3]);
+            let [r0, g0, b0] = c.rgb(s[i]);
+            let [r1, g1, b1] = c.rgb(s[i + 2]);
             d[o..o + 2].copy_from_slice(&pack_rgb565(r0, g0, b0).to_le_bytes());
             d[o + 2..o + 4].copy_from_slice(&pack_rgb565(r1, g1, b1).to_le_bytes());
         }
-    }
+    });
     for (s, d) in st.chunks_exact(4).zip(dt.chunks_exact_mut(4)) {
-        let [r0, g0, b0] = yuv_to_rgb(s[0], s[1], s[3]);
-        let [r1, g1, b1] = yuv_to_rgb(s[2], s[1], s[3]);
+        let c = Chroma::new(s[1], s[3]);
+        let [r0, g0, b0] = c.rgb(s[0]);
+        let [r1, g1, b1] = c.rgb(s[2]);
         d[..2].copy_from_slice(&pack_rgb565(r0, g0, b0).to_le_bytes());
         d[2..].copy_from_slice(&pack_rgb565(r1, g1, b1).to_le_bytes());
     }
@@ -260,32 +342,62 @@ pub fn yuyv_to_gray8(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     }
     let pixels = src.len() / 2;
     expect_len(dst, pixels)?;
-    // Four pixels (eight source bytes) per trip. One pixel per trip is a
+    // Sixteen pixels (32 source bytes) per trip. One pixel per trip is a
     // single dependent load-store pair wrapped in loop overhead, which an
-    // in-order core cannot overlap; four give the loads room to pipeline.
+    // in-order core cannot overlap; sixteen give the loads room to pipeline.
     // Same bytes selected, so the output is identical.
-    let body = pixels / 16 * 16;
-    let (sb, st) = src.split_at(body * 2);
-    let (db, dt) = dst[..pixels].split_at_mut(body);
-    for (s, d) in sb.chunks_exact(32).zip(db.chunks_exact_mut(16)) {
-        for k in 0..16 {
-            d[k] = s[k * 2];
-        }
-    }
+    let dst = &mut dst[..pixels];
+    let (st, dt) = each_run(src, dst, |s: &[u8; 32], d: &mut [u8; 16]| {
+        unroll!(K in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 => {
+            d[K] = s[K * 2];
+        });
+    });
     for (s, d) in st.chunks_exact(2).zip(dt.iter_mut()) {
         *d = s[0];
     }
     Ok(pixels)
 }
 
+/// The rounded means of two 2×2 boxes: `a` holds four pixels of one row, `b`
+/// the four below them. Bytes 0 and 2 of the result, the rest is residue.
+///
+/// Every other byte of a word has eight clear bits above it once masked, and
+/// a box sums to at most `4 · 255 + 2`, ten bits, so two boxes add side by
+/// side in one word.
+#[inline]
+const fn mean4x2_gray8(a: u32, b: u32) -> u32 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let sum = (a & EVEN) + ((a >> 8) & EVEN) + (b & EVEN) + ((b >> 8) & EVEN);
+    (sum + 0x0002_0002) >> 2
+}
+
 /// 2× box downscale of a Gray8 image; odd trailing rows/columns are dropped.
 /// Returns the output geometry.
 pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<Geometry> {
     let (w, h) = (width as usize, height as usize);
-    expect_len(src, w * h)?;
+    expect_image(src, w, h, 1)?;
     let (ow, oh) = (w / 2, h / 2);
     let out = Geometry::new(ow as u32, oh as u32, PixelFormat::Gray8)?;
     expect_len(dst, ow * oh)?;
+    // WORD ARM: the image is words and so is every row of it. One load
+    // brings four pixels and both boxes of a word pair add at once.
+    if w % 4 == 0 {
+        if let Some(words) = as_i32(&src[..w * h]) {
+            // `Geometry::new` refused a zero width, so no chunk is empty.
+            let rows = words.chunks_exact(w / 4 * 2);
+            for (rows, drow) in rows.zip(dst[..ow * oh].chunks_exact_mut(ow)) {
+                let (r0, r1) = rows.split_at(w / 4);
+                for ((a, b), d) in r0.iter().zip(r1).zip(drow.chunks_exact_mut(2)) {
+                    let m = mean4x2_gray8(*a as u32, *b as u32);
+                    d[0] = m as u8;
+                    d[1] = (m >> 16) as u8;
+                }
+            }
+            return Ok(out);
+        }
+    }
+
+    // BYTE ARM: the oracle, and every width or address that is not words.
     // Slice both source rows to exactly the span this row reads and slice the
     // destination row too, then walk them as fixed 2-byte chunks. Indexing
     // `r0[2 * ox + 1]` and `dst[oy * ow + ox]` left the compiler unable to
@@ -330,7 +442,7 @@ pub fn downscale2x_gray8(src: &[u8], width: u32, height: u32, dst: &mut [u8]) ->
 /// 2× box downscale of an RGB565 (LE) image, per channel.
 pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -> Result<Geometry> {
     let (w, h) = (width as usize, height as usize);
-    expect_len(src, w * h * 2)?;
+    expect_image(src, w, h, 2)?;
     let (ow, oh) = (w / 2, h / 2);
     let out = Geometry::new(ow as u32, oh as u32, PixelFormat::Rgb565)?;
     expect_len(dst, ow * oh * 2)?;
@@ -363,14 +475,9 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
             let mut c1 = r1.chunks_exact(8);
             let mut cd = drow.chunks_exact_mut(4);
             for ((s0, s1), d) in c0.by_ref().zip(c1.by_ref()).zip(cd.by_ref()) {
-                for k in 0..4 {
-                    let (q0, q1) = (s0[k * 2], s0[k * 2 + 1]);
-                    let (q2, q3) = (s1[k * 2], s1[k * 2 + 1]);
-                    let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-                    let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-                    let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-                    d[k] = pack_rgb565(r, g, b);
-                }
+                unroll!(K in 0 1 2 3 => {
+                    d[K] = mean4_rgb565([s0[K * 2], s0[K * 2 + 1], s1[K * 2], s1[K * 2 + 1]]);
+                });
             }
             for ((s0, s1), d) in c0
                 .remainder()
@@ -378,14 +485,7 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
                 .zip(c1.remainder().chunks_exact(2))
                 .zip(cd.into_remainder().iter_mut())
             {
-                // Keep the four PACKED pixels live and widen one channel at a
-                // time, exactly as the byte arm does -- unpacking all four
-                // first spills the register window.
-                let (q0, q1, q2, q3) = (s0[0], s0[1], s1[0], s1[1]);
-                let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-                let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-                let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-                *d = pack_rgb565(r, g, b);
+                *d = mean4_rgb565([s0[0], s0[1], s1[0], s1[1]]);
             }
         }
         return Ok(out);
@@ -403,20 +503,11 @@ pub fn downscale2x_rgb565(src: &[u8], width: u32, height: u32, dst: &mut [u8]) -
             .zip(r1.chunks_exact(4))
             .zip(drow.chunks_exact_mut(2))
         {
-            // Keep the four PACKED pixels live and widen one channel at a
-            // time. Unpacking all four into `[u8; 3]` first put twelve values
-            // plus three iterators live at once, far past the usable Xtensa
-            // register window, and the loop spilled: 30 stores per output
-            // pixel where the algorithm needs two. Same per-channel
-            // arithmetic and rounding, so the output bytes are identical.
             let q0 = u16::from_le_bytes([s0[0], s0[1]]);
             let q1 = u16::from_le_bytes([s0[2], s0[3]]);
             let q2 = u16::from_le_bytes([s1[0], s1[1]]);
             let q3 = u16::from_le_bytes([s1[2], s1[3]]);
-            let r = ((r5to8(q0) + r5to8(q1) + r5to8(q2) + r5to8(q3) + 2) / 4) as u8;
-            let g = ((g6to8(q0) + g6to8(q1) + g6to8(q2) + g6to8(q3) + 2) / 4) as u8;
-            let b = ((b5to8(q0) + b5to8(q1) + b5to8(q2) + b5to8(q3) + 2) / 4) as u8;
-            d.copy_from_slice(&pack_rgb565(r, g, b).to_le_bytes());
+            d.copy_from_slice(&mean4_rgb565([q0, q1, q2, q3]).to_le_bytes());
         }
     }
     Ok(out)
@@ -440,6 +531,50 @@ mod tests {
             assert!((i32::from(r) - i32::from(r2)).abs() <= 7);
             assert!((i32::from(g) - i32::from(g2)).abs() <= 3);
             assert!((i32::from(b) - i32::from(b2)).abs() <= 7);
+        }
+    }
+
+    #[test]
+    fn clamp_is_clamp() {
+        for v in (-70_000..70_000).chain([i32::MIN, i32::MAX]) {
+            assert_eq!(i32::from(clamp(v)), v.clamp(0, 255), "{v}");
+        }
+    }
+
+    /// What `mean4_rgb565` replaced, one channel at a time.
+    fn mean4_by_channel(q: [u16; 4]) -> u16 {
+        let px = q.map(unpack_rgb565);
+        let m = |c: usize| ((px.iter().map(|p| u32::from(p[c])).sum::<u32>() + 2) / 4) as u8;
+        pack_rgb565(m(0), m(1), m(2))
+    }
+
+    #[test]
+    fn mean4_is_the_per_channel_mean() {
+        // Each channel alone, every multiset of four levels.
+        for (shift, top) in [(0u32, 32u16), (11, 32), (5, 64)] {
+            for a in 0..top {
+                for b in 0..=a {
+                    for c in 0..=b {
+                        for d in 0..=c {
+                            let q = [a << shift, b << shift, c << shift, d << shift];
+                            assert_eq!(mean4_rgb565(q), mean4_by_channel(q), "{q:04x?}");
+                        }
+                    }
+                }
+            }
+        }
+        // All three together: noise, with full-scale pixels mixed in so the
+        // fields reach their largest sums side by side.
+        let mut s = 0x565_565u64;
+        for i in 0..400_000u32 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mut q: [u16; 4] = core::array::from_fn(|k| (s >> (16 * k)) as u16);
+            for (k, p) in q.iter_mut().enumerate() {
+                if i >> k & 1 == 1 {
+                    *p = 0xFFFF;
+                }
+            }
+            assert_eq!(mean4_rgb565(q), mean4_by_channel(q), "{q:04x?}");
         }
     }
 
