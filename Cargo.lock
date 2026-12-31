@@ -28,9 +28,9 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "rusty_esp_core"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb12b849e7dff56f2b29f05dadfa3254ceaf7c79de6ee9a13a953fb21a0cf4b1"
+checksum = "bd715e236bb1cbfd7f24fce018d5c0a180b73a892a28a1c06223895a3c0d5a18"
 
 [[package]]
 name = "rusty_esp_dsp"
