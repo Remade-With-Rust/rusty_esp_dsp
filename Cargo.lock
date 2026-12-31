@@ -34,7 +34,7 @@ checksum = "bd715e236bb1cbfd7f24fce018d5c0a180b73a892a28a1c06223895a3c0d5a18"
 
 [[package]]
 name = "rusty_esp_dsp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libm",
  "rusty_esp_core",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_dsp-esp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libm",
  "rusty_esp_core",
